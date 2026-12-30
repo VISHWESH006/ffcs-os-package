@@ -165,6 +165,28 @@ test('actual Node API → Python CLI → DataStore → parser and optimizer', as
     assert.equal(optimized.mode, 'PLANNING');
     assert.equal(optimized.timetables[0].courses[0].overallRating, null);
 
+    const multipleCombinations = [{
+      courseCode: 'CSE9101', courseName: 'Combination regression A', credits: 3, options: [
+        { offeringId: 'cse-mon-early', facultyName: 'Faculty A', slot: 'A11', slots: ['A11'], slotVerificationStatus: 'CONFIRMED_THEORY', seatState: 'OPEN', seatsAvailable: 5, componentType: 'Theory' },
+        { offeringId: 'cse-mon-gapped', facultyName: 'Faculty A', slot: 'A11+C11', slots: ['A11', 'C11'], slotVerificationStatus: 'CONFIRMED_THEORY', seatState: 'OPEN', seatsAvailable: 5, componentType: 'Theory' },
+      ],
+    }, {
+      courseCode: 'MAT9101', courseName: 'Combination regression B', credits: 3, options: [
+        { offeringId: 'mat-tue-early', facultyName: 'Faculty B', slot: 'D11', slots: ['D11'], slotVerificationStatus: 'CONFIRMED_THEORY', seatState: 'OPEN', seatsAvailable: 5, componentType: 'Theory' },
+        { offeringId: 'mat-tue-late', facultyName: 'Faculty B', slot: 'E11', slots: ['E11'], slotVerificationStatus: 'CONFIRMED_THEORY', seatState: 'OPEN', seatsAvailable: 5, componentType: 'Theory' },
+      ],
+    }];
+    const combinationsResponse = await fetch(`${base}/optimize`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ subjects: multipleCombinations, preferences: { mode: 'PLANNING', timePreference: 'balanced' }, topN: 3 }) });
+    assert.equal(combinationsResponse.status, 200, logs);
+    const combinationsResult = await combinationsResponse.json();
+    const combinationSignatures = combinationsResult.timetables.map(tt =>
+      tt.courses.map(course => course.offeringId).sort().join('|'));
+    assert.equal(combinationsResult.timetables.length, 3);
+    assert.equal(combinationsResult.feasibleCount, 4);
+    assert.equal(combinationsResult.enumerationComplete, true);
+    assert.equal(new Set(combinationSignatures).size, 3);
+
     const invalidPreference = await fetch(`${base}/optimize`, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ subjects: parsed.subjects, preferences: { mode: 'PLANNING', timePreference: 'night' }, topN: 1 }) });
     assert.equal(invalidPreference.status, 400);
@@ -194,7 +216,8 @@ test('actual Node API → Python CLI → DataStore → parser and optimizer', as
     assert.equal(latePreferenceApiResponse.status, 200, logs);
     const latePreferenceApiResult = await latePreferenceApiResponse.json();
     assert.equal(latePreferenceApiResult.timetables[0].courses[0].offeringId, 'after-six');
-    assert.equal(latePreferenceApiResult.timetables.some(tt => tt.courses[0].offeringId === 'before-six'), false);
+    assert.equal(latePreferenceApiResult.timetables.some(tt => tt.courses[0].offeringId === 'before-six'), true,
+      'a valid lower-ranked Evening alternative is still returned');
     const earlyOnlyResponse = await fetch(`${base}/optimize`, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ subjects: [{ courseCode: 'CSE9002', courseName: 'Early-only regression', credits: 3, options: [
         { offeringId: 'early-only', facultyName: 'Faculty Early', slot: 'A11', slots: ['A11'], slotVerificationStatus: 'CONFIRMED_THEORY', seatState: 'OPEN', seatsAvailable: 5, componentType: 'Theory' },

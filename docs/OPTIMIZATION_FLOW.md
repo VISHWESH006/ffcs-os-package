@@ -36,11 +36,11 @@ The “Keep the lunch period free” setting remains a soft preference: it reduc
 
 ## Proof and alternatives
 
-The optimizer uses one CP-SAT Boolean per candidate offering and exactly-one constraints per required course. It explores weekly combinations, applies hard clashes and known travel constraints, and then fixes the proven minimum gap and selected-time-preference tiers before enumerating alternatives. It ranks alternatives in that tier by the remaining preferences and a stable offering signature. Manual locks remain fixed in every alternative.
+The optimizer uses one CP-SAT Boolean per candidate offering and exactly-one constraints per required course. It explores weekly combinations and applies hard clashes and known travel constraints. Sequential objective solves find the best incumbent; a separate enumeration of the original hard-feasible model then gathers distinct alternatives across soft-preference tiers. Results are ranked by the complete objective order and a stable offering signature. Manual locks remain fixed in every alternative.
 
-All CP-SAT stages share one absolute 20-second deadline, including alternative enumeration. An objective value is fixed only after that stage returns `OPTIMAL`. A `FEASIBLE` result retains and independently validates its incumbent, stops lower-priority stages, and never fixes that unproven value. In particular, an incomplete first continuity stage does not become a proven minimum-gap constraint. The second-stage optimum is fixed only after it is proven, so later objectives cannot worsen either proven tier.
+All CP-SAT stages share one absolute 20-second deadline, including alternative enumeration. An objective value is fixed only after that stage returns `OPTIMAL`. A `FEASIBLE` result retains its incumbent, stops lower-priority objective solves, and never fixes that unproven value. Enumeration still searches the original hard-feasible model with the remaining budget, so it can find other valid schedules and improve the known ranking. An incomplete enumeration returns the valid schedules found so far and explicitly says more alternatives or better-ranked schedules may remain.
 
-For a nonempty result, `optimizationOptimal` is true only when all ranked preference tiers are proven and alternative enumeration completes. If a lower-priority solve is interrupted, exhaustive enumeration of the fully proven continuity/time tier can still establish the remaining preference ranking. False means the returned timetable is feasible but its global optimality is unproven. An empty result with `optimizationOptimal: true` and a hard-constraint explanation is proven infeasible; an empty result with `optimizationOptimal: false` and an incomplete note is unknown or interrupted, not proven infeasible. The response does not expose a separate raw CP-SAT status enum. `enumerationComplete` reports whether the restricted alternative tier was fully enumerated. `feasibleCount` counts complete assignments visited by the enumeration callback, not the total possible feasible schedule count or only the returned top-N.
+For a nonempty result, `optimizationOptimal` is true when hard-feasible enumeration completes, because the complete set has been ranked against every preference. If enumeration is interrupted, the returned schedules remain independently valid, but global ranking and the number of possible alternatives remain unproven. An empty result with `optimizationOptimal: true` and a hard-constraint explanation is proven infeasible; an empty result with `optimizationOptimal: false` and an incomplete note is unknown or interrupted, not proven infeasible. The response does not expose a separate raw CP-SAT status enum. `enumerationComplete` reports whether all hard-feasible assignments were enumerated. `feasibleCount` counts distinct assignments seen during enumeration plus a proven-stage incumbent if it was not enumerated; it is the total only when enumeration completes.
 
 The returned score fields are presentation diagnostics. In particular, `overall` is not a weighted substitute for the lexicographic CP-SAT ranking and does not decide feasibility or schedule order.
 
@@ -55,13 +55,15 @@ flowchart TD
   E --> F[Minimize morning and afternoon internal gaps]
   F --> G{Gap stage OPTIMAL?}
   G -->|OPTIMAL| H[Fix proven gap optimum]
-  G -->|FEASIBLE| X[Return validated incumbent as incomplete; do not fix gap value]
+  G -->|FEASIBLE| X[Keep feasible incumbent; do not fix unproven gap value]
   H --> I[Morning: minimize afternoon occupancy, then daily finish; Evening: later start; Balanced: no time objective]
   I --> J{Selected time stage OPTIMAL?}
   J -->|OPTIMAL| K[Fix proven time-preference optimum]
-  J -->|FEASIBLE| Y[Return validated incumbent; keep proven continuity tier]
+  J -->|FEASIBLE| Y[Keep feasible incumbent; do not fix unproven time value]
   K --> L[Apply remaining enabled soft preferences lexicographically]
-  L --> M[Enumerate and rank alternatives in the best proven prefix]
+  L --> M[Enumerate all hard-feasible assignments within remaining budget]
+  X --> M
+  Y --> M
   M --> N[Independently validate exact offerings, times, seats, clashes, and travel]
   N --> O[Return schedules and proof status]
 ```

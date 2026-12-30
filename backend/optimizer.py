@@ -506,11 +506,14 @@ def optimize(inp: OptimizeInput) -> OptimizeResult:
         ("lunch occupancy", sum(lunch_terms)),
         ("weekday coverage", 5 - sum(weekday_active)),
     ])
+    # Keep an unconstrained copy of the hard-feasible model. The lexicographic
+    # stages find the best schedule, but alternatives must include other valid
+    # soft-preference tiers when the best tier has fewer than topN solutions.
+    all_hard_feasible_model = model.Clone()
     solver = cp_model.CpSolver()
     solver.parameters.num_workers = 1
     solver.parameters.random_seed = 0
     incumbent: Optional[Tuple[List[Tuple[Subject, FacultyOption]], TimetableScore]] = None
-    best_prefix_model = None
     all_stages_optimal = True
     note = None
     continuity_optimum: Optional[int] = None
@@ -555,21 +558,14 @@ def optimize(inp: OptimizeInput) -> OptimizeResult:
             continuity_optimum = optimum
         model.Add(objective == optimum)
         model.ClearObjective()
-        mode_stage_finished = (label == "morning daily finish time" if prefs.timePreference == "morning" else
-                               label == "evening later-start preference" if prefs.timePreference == "evening" else
-                               label == "weekly continuity")
-        if mode_stage_finished:
-            best_prefix_model = model.Clone()
-
     if incumbent is None:
         return OptimizeResult(timetables=[], durationMs=int(time.monotonic()*1000)-start_ms,
             feasibleCount=0, mode=mode, infeasibleExplanation=note or "Optimization did not find a complete timetable.",
             excludedOfferings=excluded, optimizationOptimal=False, optimizationNote=note)
 
-    # Enumeration uses the fixed lexicographic optimum. Reuse a compact callback over the one-hot variables.
+    # Enumerate the hard-feasible space; lexicographic preferences determine its
+    # ranking but do not hide valid alternatives outside the best objective tier.
     class Collector(cp_model.CpSolverSolutionCallback):
-        def __init__(self):
-            super().__init__(); self.visited = 0; self.solutions = []
         def on_solution_callback(self):
             chosen = [(filtered[i], option_lists[i][next(j for j, lit in enumerate(selected_literals[i]) if self.Value(lit))])
                       for i in range(len(filtered))]
@@ -577,61 +573,68 @@ def optimize(inp: OptimizeInput) -> OptimizeResult:
                 tuple(option.slots), option.venue, option.building, option.componentType, option.seatState,
                 option.seatsAvailable, option.availableSeats, option.totalSeats, option.classStatus)))
                 for subject, option in chosen)
-            if any(existing[2] == signature for existing in self.solutions):
+            if signature in self.seen:
                 return
+            self.seen.add(signature)
             self.visited += 1
             score = compute_score(chosen, prefs)
             self.solutions.append((chosen, score, signature))
-            self.solutions.sort(key=lambda item: (item[1].preferredFreeDayPenalty,
-                item[1].maxGapPenalty, item[1].walkingPenalty,
-                item[1].ab02Transitions, item[1].isolatedDays, item[1].lunchPenalty,
-                5-item[1].weekdaysCovered,
-                tuple((subject.courseCode, option.offeringId or "") for subject, option in item[0])))
+            self.solutions.sort(key=rank_key)
             self.solutions = self.solutions[:top_n]
+        def __init__(self):
+            super().__init__(); self.visited = 0; self.solutions = []; self.seen = set()
+
+    period_index = {start: index for index, (start, _) in enumerate(periods)}
+
+    def rank_key(item):
+        chosen, score, signature = item
+        occupied: Dict[str, set[int]] = {}
+        for _, option in chosen:
+            for day, start, _, _ in expand_slot(option.slot):
+                occupied.setdefault(day, set()).add(period_index[start])
+        if prefs.timePreference == "morning":
+            afternoon_count = sum(index >= 3 for indices in occupied.values() for index in indices)
+            finish_sum = sum(max(indices) for indices in occupied.values() if indices)
+            time_key = (afternoon_count, finish_sum)
+        elif prefs.timePreference == "evening":
+            time_key = (sum(len(periods) - 1 - min(indices) for indices in occupied.values() if indices),)
+        else:
+            time_key = ()
+        return (score.totalWeeklyGaps, time_key, score.preferredFreeDayPenalty,
+                score.maxGapPenalty, score.walkingPenalty, score.ab02Transitions,
+                score.isolatedDays, score.lunchPenalty, 5-score.weekdaysCovered, signature)
+
     collector = Collector()
     enum_status = cp_model.UNKNOWN
     remaining = deadline - time.monotonic()
-    if best_prefix_model is not None and remaining > 0:
-        tier_literals = [[best_prefix_model.GetBoolVarFromProtoIndex(lit.Index()) for lit in group]
+    if remaining > 0:
+        tier_literals = [[all_hard_feasible_model.GetBoolVarFromProtoIndex(lit.Index()) for lit in group]
                          for group in selected_literals]
-        # The collector uses the original variables only for callback identity, so
-        # bind it to the equivalent literals in the cloned minimum-AB02 model.
+        # Bind callback literals to their counterparts in the hard-feasible clone.
         original_literals = selected_literals
         selected_literals = tier_literals
         solver.parameters.max_time_in_seconds = remaining
         solver.parameters.enumerate_all_solutions = True
-        enum_status = solver.Solve(best_prefix_model, collector)
+        enum_status = solver.Solve(all_hard_feasible_model, collector)
         selected_literals = original_literals
-    else:
-        fallback_signature = tuple((subject.courseCode, repr((option.offeringId, option.facultyName, option.slot,
-            tuple(option.slots), option.venue, option.building, option.componentType, option.seatState,
-            option.seatsAvailable, option.availableSeats, option.totalSeats, option.classStatus)))
-            for subject, option in incumbent[0])
-        collector.solutions = [(incumbent[0], incumbent[1], fallback_signature)]
-        collector.visited = 1
     enumeration_complete = enum_status == cp_model.OPTIMAL
-    if enumeration_complete and best_prefix_model is not None:
-        # Exhaustive ranking of the proven continuity/time tier also proves
-        # every later lexicographic objective, even if a staged solve timed out.
+    if enumeration_complete:
+        # Exhaustive hard-feasible enumeration proves the complete ranked set.
         all_stages_optimal = True
         note = None
     elif not enumeration_complete:
-        if best_prefix_model is None:
-            note = f"{note or 'The best continuity/time tier was not proven; the returned feasible schedule may not be globally optimal.'} Alternative enumeration did not complete; optimization is incomplete."
-        else:
-            note = "The best proven continuity/time tier is fixed, but enumeration was interrupted; lower-priority ranking and alternatives may be incomplete."
+        note = "Enumeration of valid alternatives was interrupted; the returned schedules are valid, but additional combinations or better-ranked alternatives may remain."
 
     # Preserve the fully optimized incumbent even if tier enumeration ended early.
     incumbent_signature = tuple((subject.courseCode, repr((option.offeringId, option.facultyName, option.slot,
         tuple(option.slots), option.venue, option.building, option.componentType, option.seatState,
         option.seatsAvailable, option.availableSeats, option.totalSeats, option.classStatus)))
         for subject, option in incumbent[0])
-    if not any(item[2] == incumbent_signature for item in collector.solutions):
+    if incumbent_signature not in collector.seen:
+        collector.seen.add(incumbent_signature)
+        collector.visited += 1
         collector.solutions.append((incumbent[0], incumbent[1], incumbent_signature))
-    collector.solutions.sort(key=lambda item: (item[1].preferredFreeDayPenalty,
-        item[1].maxGapPenalty, item[1].walkingPenalty,
-        item[1].ab02Transitions, item[1].isolatedDays, item[1].lunchPenalty,
-        5-item[1].weekdaysCovered, item[2]))
+    collector.solutions.sort(key=rank_key)
     collector.solutions = collector.solutions[:top_n]
 
     timetables = []

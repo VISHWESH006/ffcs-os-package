@@ -147,9 +147,9 @@ Runs the CP-SAT optimizer and returns top-N ranked timetables.
 
 **Notes:**
 - Runs deterministic CP-SAT sequential optimization within a 20-second search budget
-- Fixes each proven objective optimum before optimizing the next; topN applies to distinct schedules in the proven weekly-continuity and selected time-preference tier, ranked by the remaining objective hierarchy
+- Fixes each proven objective optimum before optimizing the next; topN returns distinct hard-feasible schedules ranked by the complete lexicographic preference order, including alternatives outside the best soft-preference tier
 - Reports optimizationOptimal, enumerationComplete, and optimizationNote when proof or alternative enumeration is incomplete
-- feasibleCount is the number of assignments visited in the proven continuity and selected time-preference tier, not all feasible schedules
+- feasibleCount counts distinct complete assignments seen during enumeration plus a proven-stage incumbent if it was not enumerated; it is the total only when enumerationComplete is true
 
 ---
 
@@ -175,7 +175,7 @@ Saves preferences. Body: same `PreferencesInput` schema as the `preferences` fie
 | avoidEarlyMorning, avoidSaturday | boolean or null | false/null | Accepted for compatibility; not separate objectives in the current optimizer. |
 | teacherPriority, prioritizeDifficulty, prioritizeAttendance | deprecated | n/a | Accepted for compatibility; ignored by the optimizer. |
 
-The solver minimizes internal weekly gaps first, separating periods 1–3 from 4–7 so lunch does not count as a gap. Morning mode then minimizes occupied afternoon periods and daily finish periods; Evening mode excludes offerings with any 08:30 AM component, then prefers later starts. Enabled additional preferences follow lexicographically. `/slots` serves the frontend timetable from `backend/data/slots.csv`. `optimizationOptimal`, `enumerationComplete`, and `optimizationNote` expose proof and timeout status. `feasibleCount` is the number of complete assignments visited by enumeration, not the total possible schedule count. See [OPTIMIZATION_FLOW.md](OPTIMIZATION_FLOW.md) for exact order and semantics.
+The solver minimizes internal weekly gaps first, separating periods 1–3 from 4–7 so lunch does not count as a gap. Morning mode then minimizes occupied afternoon periods and daily finish periods; Evening mode excludes offerings with any 08:30 AM component, then prefers later starts. Enabled additional preferences follow lexicographically. `/slots` serves the frontend timetable from `backend/data/slots.csv`. After optimization, the solver enumerates hard-feasible assignments and ranks them by the same objective order. `optimizationOptimal`, `enumerationComplete`, and `optimizationNote` expose proof and timeout status. When enumeration completes, `feasibleCount` is the total distinct hard-feasible combinations; otherwise it reports the distinct combinations encountered plus any missing staged incumbent. See [OPTIMIZATION_FLOW.md](OPTIMIZATION_FLOW.md) for exact order and semantics.
 ## Timetables (Saved)
 
 ### `GET /timetables`

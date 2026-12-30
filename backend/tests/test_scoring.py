@@ -141,11 +141,13 @@ def test_morning_prefers_earlier_finish_when_continuity_is_equal():
     assert result.timetables[0].score.lastClassByDay["MON"] == "10:00"
 
 
-def test_morning_timetable_that_fits_before_lunch_has_no_policy_fallback_note():
+def test_morning_returns_before_lunch_best_and_explains_post_lunch_alternative():
     result = run([subject("CSE1001", option("A11", oid="before-lunch"),
                             option("A21", oid="after-lunch"))], timePreference="morning")
     assert result.timetables[0].courses[0].offeringId == "before-lunch"
-    assert result.policyFallbackNote is None
+    assert result.policyFallbackNote is not None
+    assert "Some returned Morning alternatives include post-lunch classes" in result.policyFallbackNote
+    assert {tt.courses[0].offeringId for tt in result.timetables} == {"before-lunch", "after-lunch"}
 
 
 def test_policy_and_lunch_fallback_notes_only_describe_returned_fallbacks():
@@ -518,8 +520,36 @@ def test_every_returned_alternative_passes_independent_validation():
                 subject("MAT1001", option("C11", "Math", oid="mat-c"), option("D11", "Math", oid="mat-d"))]
     inp = OptimizeInput(subjects=subjects, preferences=PreferencesInput(mode="PLANNING"), topN=10)
     result = optimize(inp)
-    assert len(result.timetables) == 3  # the fourth combination has a real internal gap and is outside the optimum tier
+    assert len(result.timetables) == 4  # the gapped combination remains valid and is returned after zero-gap choices
+    assert result.optimizationOptimal is True
+    assert result.enumerationComplete is True
     assert all(_schedule_final_valid(timetable, inp) for timetable in result.timetables)
+    signatures = [tuple(course.offeringId for course in timetable.courses) for timetable in result.timetables]
+    assert len(signatures) == len(set(signatures))
+
+
+def test_top_n_limits_distinct_valid_combinations_without_duplicates():
+    subjects = [subject("CSE1001", option("A11", oid="cse-mon-early"), option("B11", oid="cse-mon-late")),
+                subject("MAT1001", option("D11", "Math", oid="mat-tue-early"),
+                        option("E11", "Math", oid="mat-tue-late"))]
+    inp = OptimizeInput(subjects=subjects, preferences=PreferencesInput(mode="PLANNING"), topN=2)
+    result = optimize(inp)
+    assert len(result.timetables) == 2
+    signatures = [tuple(course.offeringId for course in timetable.courses) for timetable in result.timetables]
+    assert len(signatures) == len(set(signatures))
+    assert all(_schedule_final_valid(timetable, inp) for timetable in result.timetables)
+    assert result.feasibleCount == 4
+    assert result.enumerationComplete is True
+
+
+def test_only_one_valid_combination_is_reported_after_complete_enumeration():
+    inp = OptimizeInput(subjects=[subject("CSE1001", option("A11", oid="only"))],
+        preferences=PreferencesInput(mode="PLANNING"), topN=20)
+    result = optimize(inp)
+    assert len(result.timetables) == 1
+    assert result.feasibleCount == 1
+    assert result.enumerationComplete is True
+    assert result.optimizationOptimal is True
 
 
 def test_enumeration_reports_optimality_and_feasible_count_consistently():
@@ -547,11 +577,12 @@ def test_interrupted_optimization_does_not_claim_global_optimality(monkeypatch):
         def __init__(self):
             self.parameters = SimpleNamespace()
             self.solve_calls = 0
-        def Solve(self, model):
-            self.solve_calls += 1
-            observed["model"] = model
-            observed["constraint_count"] = len(model.Proto().constraints)
-            observed["solve_calls"] = self.solve_calls
+        def Solve(self, model, callback=None):
+            if callback is None:
+                self.solve_calls += 1
+                observed["model"] = model
+                observed["constraint_count"] = len(model.Proto().constraints)
+                observed["solve_calls"] = self.solve_calls
             return optimizer.cp_model.FEASIBLE
         def Value(self, variable):
             return variable.Name() == "pick_0_0"
@@ -561,7 +592,7 @@ def test_interrupted_optimization_does_not_claim_global_optimality(monkeypatch):
     assert result.timetables
     assert result.optimizationOptimal is False
     assert result.enumerationComplete is False
-    assert "incomplete" in (result.optimizationNote or "")
+    assert "interrupted" in (result.optimizationNote or "")
     assert observed["solve_calls"] == 1
     assert len(observed["model"].Proto().constraints) == observed["constraint_count"]
 
@@ -609,3 +640,38 @@ def test_solver_stages_share_one_twenty_second_deadline(monkeypatch):
     assert result.timetables
     assert budgets == [20.0, 17.0, 14.0, 11.0, 8.0, 5.0, 2.0]
     assert result.optimizationOptimal is False  # enumeration had no time left on the same deadline
+
+
+def test_interrupted_alternative_enumeration_returns_valid_incumbent_with_honest_note(monkeypatch):
+    from types import SimpleNamespace
+    from backend import optimizer
+
+    now = [0.0]
+    enumeration_budgets = []
+
+    class InterruptedEnumerationSolver:
+        def __init__(self):
+            self.parameters = SimpleNamespace(max_time_in_seconds=0.0, enumerate_all_solutions=False)
+        def Solve(self, model, callback=None):
+            now[0] += 1.0
+            if callback is not None:
+                enumeration_budgets.append(self.parameters.max_time_in_seconds)
+                return optimizer.cp_model.FEASIBLE
+            return optimizer.cp_model.OPTIMAL
+        def Value(self, variable):
+            return variable.Name() == "pick_0_0"
+        def ObjectiveValue(self):
+            return 0.0
+
+    monkeypatch.setattr(optimizer.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(optimizer.cp_model, "CpSolver", InterruptedEnumerationSolver)
+    inp = OptimizeInput(subjects=[subject("CSE1001", option("A11", oid="one"), option("B11", oid="two"))],
+        preferences=PreferencesInput(mode="PLANNING"), topN=5)
+    result = optimize(inp)
+    assert len(result.timetables) == 1
+    assert _schedule_final_valid(result.timetables[0], inp)
+    assert result.enumerationComplete is False
+    assert result.optimizationOptimal is False
+    assert result.feasibleCount == 1
+    assert "enumeration of valid alternatives was interrupted" in (result.optimizationNote or "").lower()
+    assert enumeration_budgets and enumeration_budgets[0] <= 20

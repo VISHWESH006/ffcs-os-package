@@ -90,7 +90,7 @@ Hard constraints:
 
 Search:
   sequentially optimize and fix each integer objective optimum
-  enumerate distinct assignments at that objective vector, within a 20-second budget
+  enumerate distinct hard-feasible assignments and rank by the full objective vector, within one 20-second budget
 ```
 
 The optimizer first minimizes weekly internal gaps separately within periods 1–3 and 4–7, so lunch is not counted as a gap. It next follows the selected Morning (early finish), Evening (late start), or Balanced (neutral) preference, then applies preferred day off, maximum gap, mapped walking, AB02, lunch, and weekday objectives. Day Scholar data is not used during timetable generation. Frontend timetable rendering obtains the authoritative slots from the API, which loads backend/data/slots.csv. Travel uses only known entries in the existing matrix; unknown routes remain unknown. Faculty ratings do not affect the objective. See [OPTIMIZATION_FLOW.md](OPTIMIZATION_FLOW.md) for precise objectives and proof semantics.

@@ -88,7 +88,7 @@ test('default-path migration copies a valid legacy store and leaves the original
     });
     const response = await fetch(`${running.base}/preferences`);
     assert.equal(response.status, 200);
-    assert.equal((await response.json()).maxGap, 4, 'unowned legacy preferences are not assigned to the authenticated test user');
+    assert.equal((await response.json()).maxGap, 2, 'unowned legacy preferences are not assigned; canonical planner defaults apply');
     assert.equal(readFileSync(storePath, 'utf8'), legacyContents);
     assert.equal(readFileSync(legacyPath, 'utf8'), legacyContents, 'migration must copy, not delete, the source file');
   } finally {
