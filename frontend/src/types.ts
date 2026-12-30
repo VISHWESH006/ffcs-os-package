@@ -57,10 +57,8 @@ export interface Preferences {
   maxGap: number;
   maxClassesPerDay: number;
   preferredFreeDay: string | null;
-  avoidEarlyMorning: boolean;
   walkingPriority: boolean;
   mandatoryLunch: boolean;
-  dayScholar: boolean;
   selectedOfferings?: Record<string, string>;
 }
 
@@ -76,6 +74,10 @@ export interface TimetableCourse {
   componentType?: string | null;
   slots?: string[];
   seatState?: SeatState;
+  seatsAvailable?: number | null;
+  availableSeats?: number | null;
+  totalSeats?: number | null;
+  classStatus?: string | null;
 }
 
 export interface TimetableCell {
@@ -91,7 +93,7 @@ export interface TimetableCell {
 
 export interface RankedTimetable {
   rank: number;
-  score: { overall: number; gapScore: number; travelScore: number | null; lunchScore: number; morningScore: number; preferenceMatch: number };
+  score: { overall: number; gapScore: number; travelScore: number | null; lunchScore: number; morningScore: number; preferenceMatch: number; ab02Transitions?: number; lateClassPenalty?: number; internalGapPeriods?: number; isolatedDays?: number; lunchPenalty?: number; weekdaysCovered?: number; timePreference?: string; timePreferencePenalty?: number; dayScholarPenalty?: number; preferredFreeDayPenalty?: number; maxGapPenalty?: number; walkingPenalty?: number; totalWeeklyGaps?: number; gapsByDay?: Record<string, number>; firstClassByDay?: Record<string, string>; lastClassByDay?: Record<string, string>; zeroGap?: boolean };
   grid: TimetableCell[];
   courses: TimetableCourse[];
 }
@@ -110,6 +112,8 @@ export interface OptimizeResult {
   lunchPreferenceNote?: string | null;
   policyFallbackNote?: string | null;
   optimizationOptimal?: boolean;
+  optimizationNote?: string | null;
+  enumerationComplete?: boolean;
 }
 
 export interface OfficialSlot {
@@ -131,5 +135,5 @@ export interface SavedTimetableSummary {
 
 export const DEFAULT_PREFERENCES: Preferences = {
   mode: 'LIVE_REGISTRATION', timePreference: 'balanced', maxGap: 2, maxClassesPerDay: 6,
-  preferredFreeDay: null, avoidEarlyMorning: false, walkingPriority: true, mandatoryLunch: true, dayScholar: false,
+  preferredFreeDay: null, walkingPriority: true, mandatoryLunch: true,
 };

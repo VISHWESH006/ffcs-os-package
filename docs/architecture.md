@@ -1,4 +1,4 @@
-﻿# FFCS OS — System Architecture
+# FFCS OS — System Architecture
 
 ## Overview
 
@@ -81,19 +81,19 @@ Pure Python, no web framework required for subprocess use.
 
 ```
 Variables:
-  choice[i] ∈ {0 … |options[i]|-1}   one integer per subject
+  pick[i,j] ∈ {0,1}   whether offering j is selected for subject i
 
 Hard constraints:
   every required subject has exactly one eligible offering
   verified slot codes, mode-specific seat rules, and no overlapping meetings
-  Evening policy excludes 08:30 offerings
+  known physical travel must fit between consecutive same-day classes
 
 Search:
-  enumerate complete clash-free assignments, up to 8 seconds
-  score each full timetable in the callback and retain top-N
+  sequentially optimize and fix each integer objective optimum
+  enumerate distinct assignments at that objective vector, within a 20-second budget
 ```
 
-There is no CP-SAT weighted objective shortlist that can discard a better complete schedule before ranking. Morning and Evening apply separate lexicographic policy tiers before the soft score. The documented score weights and soft Day Scholar, lunch, gap, preferred-day, and verified-travel behavior are in [OPTIMIZATION_FLOW.md](OPTIMIZATION_FLOW.md). Faculty ratings do not affect the objective. Soft preferences, including preferred free day and Day Scholar finish time, are not hard constraints.
+The optimizer first minimizes weekly internal gaps separately within periods 1–3 and 4–7, so lunch is not counted as a gap. It next follows the selected Morning (early finish), Evening (late start), or Balanced (neutral) preference, then applies preferred day off, maximum gap, mapped walking, AB02, lunch, and weekday objectives. Day Scholar data is not used during timetable generation. Frontend timetable rendering obtains the authoritative slots from the API, which loads backend/data/slots.csv. Travel uses only known entries in the existing matrix; unknown routes remain unknown. Faculty ratings do not affect the objective. See [OPTIMIZATION_FLOW.md](OPTIMIZATION_FLOW.md) for precise objectives and proof semantics.
 
 ### 4. Browser Extension (`browser-extension/`)
 
@@ -127,4 +127,3 @@ VTOP page
 - VTOP credentials are never requested, stored, or transmitted
 - Faculty ratings come from the bundled `faculty_ratings.csv`, not scraped live
 - All persistence is in `localStorage` (frontend) and `platform application-data/FFCS OS/ffcs_store.json` (backend)
-

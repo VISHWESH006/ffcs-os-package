@@ -2,7 +2,6 @@
 import unittest
 from pathlib import Path
 import csv
-import json
 import pytest
 from backend.data_loader import DataStore
 from backend.models import BuildingMetadata
@@ -17,15 +16,20 @@ class TestDataLoader(unittest.TestCase):
         self.assertTrue(len(DataStore.slot_times) == 42)
         self.assertTrue(len(DataStore.walking_matrix) > 0)
 
-    def test_frontend_slots_match_authoritative_csv(self):
+    def test_frontend_fetches_slot_definitions_from_authoritative_api(self):
         root = Path(__file__).resolve().parents[2]
         with (root / "backend" / "data" / "slots.csv").open(encoding="utf-8", newline="") as handle:
             source = list(csv.DictReader(handle))
-        frontend = json.loads((root / "frontend" / "src" / "data" / "slots.json").read_text(encoding="utf-8-sig"))
         normalized = [{"slotCode": row["SlotCode"], "day": row["Day"], "timeStart": row["TimeStart"],
                        "timeEnd": row["TimeEnd"], "slotType": row["SlotType"]} for row in source]
-        self.assertEqual(frontend, normalized)
-        self.assertEqual(len(frontend), 42)
+        actual = [{"slotCode": slot.slotCode, "day": slot.day, "timeStart": slot.timeStart,
+                   "timeEnd": slot.timeEnd, "slotType": slot.slotType} for slot in DataStore.slots]
+        self.assertEqual(actual, normalized)
+        self.assertEqual(len(actual), 42)
+        client = (root / "frontend" / "src" / "api" / "client.ts").read_text(encoding="utf-8")
+        app = (root / "frontend" / "src" / "App.tsx").read_text(encoding="utf-8")
+        self.assertIn("request<{ slots: OfficialSlot[] }>('/slots'", client)
+        self.assertNotIn("data/slots.json", app)
 
     def test_confirmed_physical_buildings(self):
         self.assertIn("AB01", DataStore.CONFIRMED_PHYSICAL_CODES)

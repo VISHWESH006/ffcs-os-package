@@ -1,4 +1,4 @@
-import type { OptimizeResult, ParseResult, Preferences, Course, SavedTimetableSummary } from '../types';
+import type { OptimizeResult, ParseResult, Preferences, Course, SavedTimetableSummary, OfficialSlot } from '../types';
 import { currentFirebaseIdToken } from '../auth/firebase';
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? '/api';
@@ -32,6 +32,10 @@ export function parseImport(rawData: string) {
 
 export function optimize(subjects: Course[], preferences: Preferences, topN = 20) {
   return request<OptimizeResult>('/optimize', { method: 'POST', body: JSON.stringify({ subjects, preferences, topN }) });
+}
+
+export function listSlots() {
+  return request<{ slots: OfficialSlot[] }>('/slots').then(result => result.slots);
 }
 
 export function listSaved() {

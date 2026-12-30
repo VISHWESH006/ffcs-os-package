@@ -74,10 +74,13 @@ class PreferencesInput(BaseModel):
 
     preferredFreeDay: Optional[str] = None
     walkingPriority: Optional[bool] = True
-    dayScholar: Optional[bool] = False
+    # Legacy compatibility input only; does not affect timetable generation.
+    dayScholar: Optional[bool] = None
+    avoidEarlyMorning: Optional[bool] = False
+    avoidSaturday: Optional[bool] = None
 
     # Soft preference: favor schedules with 13:15 free, especially after 11:40 classes.
-    mandatoryLunch: Optional[bool] = False
+    mandatoryLunch: Optional[bool] = True
     # Legacy request field retained for older clients; lunch is now always soft.
     allowLunchFallback: Optional[bool] = False
 
@@ -88,9 +91,6 @@ class PreferencesInput(BaseModel):
     teacherPriority: Optional[bool] = None
     prioritizeDifficulty: Optional[bool] = None
     prioritizeAttendance: Optional[bool] = None
-    avoidSaturday: Optional[bool] = None
-    # Retained for older clients; the removed control no longer affects ranking.
-    avoidEarlyMorning: Optional[bool] = False
 
 
 class Preferences(PreferencesInput):
@@ -113,6 +113,23 @@ class TimetableScore(BaseModel):
     preferenceMatch: float       # 0-100 (free day + early-morning + walking)
     conflictCount: int
     teacherDataAvailable: bool   # False when ALL faculty are unknown
+    ab02Transitions: int = 0
+    lateClassPenalty: int = 0
+    internalGapPeriods: int = 0
+    isolatedDays: int = 0
+    lunchPenalty: int = 0
+    weekdaysCovered: int = 0
+    timePreference: str = "balanced"
+    timePreferencePenalty: int = 0
+    dayScholarPenalty: int = 0
+    preferredFreeDayPenalty: int = 0
+    maxGapPenalty: int = 0
+    walkingPenalty: int = 0
+    totalWeeklyGaps: int = 0
+    gapsByDay: Dict[str, int] = Field(default_factory=dict)
+    firstClassByDay: Dict[str, str] = Field(default_factory=dict)
+    lastClassByDay: Dict[str, str] = Field(default_factory=dict)
+    zeroGap: bool = True
 
 
 class TimetableCell(BaseModel):
@@ -138,6 +155,10 @@ class SelectedCourse(BaseModel):
     componentType: Optional[str] = None
     slots: List[str] = Field(default_factory=list)
     seatState: str = "UNKNOWN"
+    seatsAvailable: Optional[int] = None
+    availableSeats: Optional[int] = None
+    totalSeats: Optional[int] = None
+    classStatus: Optional[str] = None
     # Faculty rating fields — None means "No ratings available"
     overallRating: Optional[float] = None
     reviewCount: Optional[int] = None
@@ -179,6 +200,8 @@ class OptimizeResult(BaseModel):
     lunchPreferenceNote: Optional[str] = None
     policyFallbackNote: Optional[str] = None
     optimizationOptimal: bool = False
+    optimizationNote: Optional[str] = None
+    enumerationComplete: bool = False
     # Deprecated compatibility fields; the optimizer no longer has fallback passes.
     lunchFallbackUsed: bool = False
     lunchFallbackExplanation: Optional[str] = None

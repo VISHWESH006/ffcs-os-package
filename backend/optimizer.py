@@ -1,7 +1,4 @@
-"""OR-Tools CP-SAT timetable optimizer for FFCS OS.
-
-The optimizer enforces verified slot compatibility and seat rules by registration mode, ranks schedules using timetable preferences, and returns distinct faculty alternatives. Faculty ratings do not affect feasibility, scoring, or ranking. Only confirmed distances between confirmed physical buildings are used.
-"""
+"""OR-Tools CP-SAT optimizer with lexicographic objectives and hard verified travel checks."""
 from __future__ import annotations
 
 import re
@@ -24,33 +21,43 @@ from .models import (
     TimetableScore,
 )
 
-# ─── constants ────────────────────────────────────────────────────────────────
+# â”€â”€â”€ constants â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 _DAYS_ORDER   = ["MON", "TUE", "WED", "THU", "FRI", "SAT"]
 _DISPLAY_DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
 _DAY_DISPLAY  = dict(zip(_DAYS_ORDER, _DISPLAY_DAYS))
 
 def _official_periods() -> List[Tuple[str, str]]:
-    """Return the unique verified (start, end) periods in slots.csv order."""
-    by_start: Dict[str, str] = {}
+    """Return the seven unique periods in the authoritative slots.csv order."""
+    periods: List[Tuple[str, str]] = []
     for slot in DataStore.slots:
-        by_start.setdefault(slot.timeStart, slot.timeEnd)
-    return sorted(by_start.items(), key=lambda period: period[0])
+        period = (slot.timeStart, slot.timeEnd)
+        if period not in periods:
+            periods.append(period)
+    return periods
 
 
 def _clock_minutes(value: str) -> int:
     hours, minutes = value.split(":", 1)
     return int(hours) * 60 + int(minutes)
 
-# ─── slot utilities ───────────────────────────────────────────────────────────
+# â”€â”€â”€ slot utilities â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 def expand_slot(slot_str: str) -> List[Tuple[str, str, str, str]]:
-    """Expand 'A1+TA1' → list of (day, time_start, time_end, code)."""
-    codes = [s.strip() for s in re.split(r"[+,/]", slot_str) if s.strip()]
+    """Expand every atomic code; reject unknown or ambiguous mappings."""
+    codes = [part.strip().upper() for part in re.split(r"[+,/\s]+", slot_str or "") if part.strip()]
+    if not codes:
+        raise ValueError("Slot string is empty.")
+    if len(codes) != len(set(codes)):
+        raise ValueError("Slot string contains a duplicate atomic slot.")
     result = []
     for code in codes:
-        for day, ts, te in DataStore.slot_times.get(code, []):
-            result.append((day.upper(), ts, te, code))
+        entries = DataStore.slot_times.get(code, [])
+        if len(entries) != 1:
+            reason = "unknown" if not entries else "ambiguous"
+            raise ValueError(f"Slot code {code} has an {reason} official mapping.")
+        day, ts, te = entries[0]
+        result.append((day.upper(), ts, te, code))
     return result
 
 
@@ -61,83 +68,10 @@ def slots_clash(slot_a: str, slot_b: str) -> bool:
     return bool(times_a & times_b)
 
 
-# ─── timetable quality scoring ────────────────────────────────────────────────
-
-def _score_gaps(options: List[FacultyOption], max_gap: int) -> float:
-    """Score gap quality using a quadratic penalty for long idle gaps.
-
-    Continuous classes score highest.
-    30-60 min gaps (1 slot) are acceptable.
-    2+ hr gaps are penalised quadratically — a 3-hr gap costs 4× a 1-hr gap.
-    5-hr gaps cost far more than 5× a 1-hr gap (cubic tail).
-    Returns 0-1.
-    """
-    period_index = {start: index for index, (start, _) in enumerate(_official_periods())}
-    day_times: Dict[str, List[str]] = {}
-    for opt in options:
-        for d, ts, _, _ in expand_slot(opt.slot):
-            day_times.setdefault(d, []).append(ts)
-
-    total_penalty = 0.0
-    total_classes = 0
-    for times in day_times.values():
-        sorted_times = sorted({time for time in times if time in period_index}, key=period_index.__getitem__)
-        total_classes += len(sorted_times)
-        for i in range(len(sorted_times) - 1):
-            gap = period_index[sorted_times[i + 1]] - period_index[sorted_times[i]] - 1
-            if gap == 0:
-                continue
-            if gap <= max_gap:
-                total_penalty += gap * 0.5
-            else:
-                excess = gap - max_gap
-                total_penalty += excess ** 2 + (max(0, excess - 3) ** 3) * 0.5
-
-    if total_classes == 0:
-        return 1.0
-    # Scale against the largest possible number of official-period gaps.
-    period_count = len(_official_periods())
-    max_possible = total_classes * max((period_count - 1) ** 2, 1)
-    return max(0.0, 1.0 - total_penalty / max_possible)
-
-
-def _score_lunch(options: List[FacultyOption]) -> float:
-    """Score lunch-break quality.
-
-    Either lunch-adjacent period is a soft cost; occupying both adds a further
-    same-day cost. The relationship is symmetric and never affects eligibility.
-    """
-    days_with_class: Dict[str, bool] = {}
-    days_with_before: Dict[str, bool] = {}
-    days_with_after: Dict[str, bool] = {}
-    for opt in options:
-        for d, ts, _, _ in expand_slot(opt.slot):
-            days_with_class[d] = True
-            if ts == "11:40":
-                days_with_before[d] = True
-            elif ts == "13:15":
-                days_with_after[d] = True
-
-    if not days_with_class:
-        return 1.0
-    penalty = sum(
-        0.5 * bool(days_with_before.get(day))
-        + 0.5 * bool(days_with_after.get(day))
-        + 0.5 * bool(days_with_before.get(day) and days_with_after.get(day))
-        for day in days_with_class
-    )
-    return max(0.0, 1.0 - penalty / len(days_with_class))
-
+# â”€â”€â”€ timetable quality scoring â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 def _walking_metrics(options: List[FacultyOption]) -> Tuple[Optional[float], int, int]:
-    """Penalise high walking distances between consecutive classes.
-
-    IMPORTANT: Travel is calculated ONLY from verified walking distances between
-    physical buildings (scraped opt.venue / opt.building).
-    AcademicBlock and Floor from faculty_ratings.csv are NEVER used.
-    Unknown movements and CR placeholder do not gain an optimization advantage.
-    Returns 0-1.
-    """
+    """Compute display-only travel diagnostics from known building routes."""
     schedule: List[Tuple[str, str, str]] = []
     for opt in options:
         # Only parser/model-confirmed building codes participate. A room label
@@ -168,147 +102,119 @@ def _walking_metrics(options: List[FacultyOption]) -> Tuple[Optional[float], int
     return max(0.0, 1.0 - min(avg_mins / 10.0, 1.0)), transitions, unknown_transitions
 
 
-def _score_walking(options: List[FacultyOption]) -> Optional[float]:
-    return _walking_metrics(options)[0]
+def _known_building(code: Optional[str]) -> Optional[str]:
+    value = (code or "").strip().upper()
+    return value if value in DataStore.CONFIRMED_PHYSICAL_CODES else None
 
 
-def _score_morning(options: List[FacultyOption], time_preference: str) -> float:
-    """Score morning/evening balance against user preference. Returns 0-1."""
-    morning, afternoon = 0, 0
-    for opt in options:
-        for _, ts, _, _ in expand_slot(opt.slot):
-            if ts < "13:15":
-                morning += 1
-            else:
-                afternoon += 1
-    total = morning + afternoon
-    if total == 0:
-        return 0.5
-    ratio = morning / total
-    if time_preference == "morning":
-        return ratio
-    if time_preference == "evening":
-        return 1.0 - ratio
-    return 1.0 - abs(ratio - 0.5) * 2   # balanced: peak at 0.5
+def _known_walking_minutes(options: List[FacultyOption]) -> int:
+    meetings = []
+    for option in options:
+        building = _known_building(option.building)
+        for day, start, end, _ in expand_slot(option.slot):
+            meetings.append((day, start, end, building))
+    meetings.sort(key=lambda event: (_DAYS_ORDER.index(event[0]), event[1]))
+    total = 0
+    for left, right in zip(meetings, meetings[1:]):
+        if left[0] != right[0]:
+            continue
+        if left[3] and right[3]:
+            minutes = DataStore.get_walking_minutes(left[3], right[3])
+            if minutes is not None:
+                total += int(minutes)
+    return total
 
 
-def _score_free_day(options: List[FacultyOption], preferred: Optional[str]) -> float:
-    """1.0 if preferred free day has no classes, else 0.0."""
-    if not preferred:
-        return 1.0
-    target = preferred[:3].upper()
-    for opt in options:
-        for d, _, _, _ in expand_slot(opt.slot):
-            if d == target:
-                return 0.0
-    return 1.0
+def _session_gap_count(indices: set[int], start: int, end: int) -> int:
+    occupied = sorted(index for index in indices if start <= index <= end)
+    return max(0, occupied[-1] - occupied[0] + 1 - len(occupied)) if occupied else 0
 
 
-def _score_day_scholar_meetings(meetings: List[Tuple[str, str, str, str]]) -> float:
-    """Softly prefer each teaching day to finish by 18:00, and earlier if possible.
-
-    Finishing by 18:00 scores in the 0.9-1.0 range, with earlier finishes
-    slightly preferred. Finishes after 18:00 score below 0.9 and decline
-    linearly to zero at the latest official period end. The strong score change
-    expresses the preference without turning 18:00 into an eligibility rule.
-    """
-    if not meetings:
-        return 1.0
-
+def _schedule_metrics(options: List[FacultyOption], lunch_enabled: bool) -> Dict[str, Any]:
     periods = _official_periods()
-    if not periods:
-        return 1.0
-    earliest_finish = min(_clock_minutes(end) for _, end in periods)
-    latest_finish = max(_clock_minutes(end) for _, end in periods)
-    preferred_finish = 18 * 60
-    finishes_by_day: Dict[str, int] = {}
-    for day, _, end, _ in meetings:
-        finish = _clock_minutes(end)
-        finishes_by_day[day] = max(finishes_by_day.get(day, 0), finish)
+    index = {start: i for i, (start, _) in enumerate(periods)}
+    events = []
+    occupied: Dict[str, set[int]] = {}
+    for option in options:
+        for day, start, end, _ in expand_slot(option.slot):
+            if start in index:
+                i = index[start]
+                events.append((day, i, _known_building(option.building)))
+                occupied.setdefault(day, set()).add(i)
+    events.sort()
+    transitions = 0
+    for day in _DAYS_ORDER:
+        day_events = [e for e in events if e[0] == day]
+        for (_, _, left), (_, _, right) in zip(day_events, day_events[1:]):
+            if left and right and ((left == "AB02" and right in {"AB01", "AR", "LC"}) or (right == "AB02" and left in {"AB01", "AR", "LC"})):
+                transitions += 1
+    late = sum(len(periods) - 1 - i for _, i, _ in events)
+    gaps_by_day = {
+        day: _session_gap_count(occupied.get(day, set()), 0, 2)
+             + _session_gap_count(occupied.get(day, set()), 3, 6)
+        for day in _DAYS_ORDER
+    }
+    gaps = sum(gaps_by_day.values())
+    isolated = sum(1 for slots in occupied.values() if len(slots) == 1)
+    weekdays = sum(bool(occupied.get(day)) for day in _DAYS_ORDER[:5])
+    lunch = 0
+    if lunch_enabled:
+        for slots in occupied.values():
+            before, after = 2 in slots, 3 in slots
+            lunch += int(before) + int(after) + int(before and after)
+    first = {day: min(occupied[day]) for day in _DAYS_ORDER if occupied.get(day)}
+    last = {day: max(occupied[day]) for day in _DAYS_ORDER if occupied.get(day)}
+    return {"ab02": transitions, "late": late, "gaps": gaps, "gaps_by_day": gaps_by_day,
+            "first": first, "last": last, "isolated": isolated, "weekdays": weekdays, "lunch": lunch}
 
-    before_span = max(preferred_finish - earliest_finish, 1)
-    after_span = max(latest_finish - preferred_finish, 1)
-    daily_scores = []
-    for finish in finishes_by_day.values():
-        if finish <= preferred_finish:
-            score = 0.9 + 0.1 * (preferred_finish - finish) / before_span
-        else:
-            score = 0.9 * (latest_finish - finish) / after_span
-        daily_scores.append(max(0.0, min(score, 1.0)))
-    return sum(daily_scores) / len(daily_scores)
 
-
-def _score_day_scholar(options: List[FacultyOption]) -> float:
-    """Score daily finish times for the Day Scholar's soft 18:00 preference."""
-    return _score_day_scholar_meetings(
-        [meeting for opt in options for meeting in expand_slot(opt.slot)]
-    )
-
-
-# ─── composite timetable score ────────────────────────────────────────────────
-
-def compute_score(
-    selected: List[Tuple[Subject, FacultyOption]],
-    prefs: PreferencesInput,
-) -> TimetableScore:
-    """Multi-dimensional TimetableScore for a candidate timetable.
-
-    Teacher ratings are removed from optimization per Phase 1.2 remediation.
-    Faculty information remains visible and under manual student control.
-    Objective components:
-      Gap Quality: 30%
-      Preference Match: 25% (configured preferred free day and Day Scholar finish time)
-      Travel Efficiency: 20% (verified building walking distances)
-      Lunch Quality: 15%
-      Morning/Evening Balance: 10%
-    """
-    options_only = [opt for _, opt in selected]
-    mandatory_lunch = prefs.mandatoryLunch or False
-
-    # ── sub-scores ────────────────────────────────────────────────────────────
-    gap_score    = _score_gaps(options_only, prefs.maxGap if prefs.maxGap is not None else 2)
-    travel_score, travel_known, travel_unknown = _walking_metrics(options_only)
-    # Day Scholar and lunch are independent. Lunch is always a soft preference.
-    lunch_score  = _score_lunch(options_only) if mandatory_lunch else 1.0
-    morning_score= _score_morning(options_only, prefs.timePreference or "balanced")
-    free_score   = _score_free_day(options_only, prefs.preferredFreeDay)
-
-    # Only preferences that the user can currently select contribute here.
-    # The retired early-class control and unsupported unconditional Saturday
-    # penalty do not affect the score.
-    pref_parts = []
-    if prefs.preferredFreeDay:
-        pref_parts.append(free_score)
-    if prefs.dayScholar:
-        pref_parts.append(_score_day_scholar(options_only))
-    preference_match = sum(pref_parts) / len(pref_parts) if pref_parts else 1.0
-
-    # Composite weighted score (0-100)
-    available_weights = [(0.30, gap_score), (0.25, preference_match), (0.15, lunch_score), (0.10, morning_score)]
-    if prefs.walkingPriority and travel_score is not None:
-        available_weights.append((0.20, travel_score))
-    weight_total = sum(weight for weight, _ in available_weights)
-    overall_01 = sum(weight * score for weight, score in available_weights) / weight_total
-    overall = round(min(overall_01, 1.0) * 100, 2)
-
+def compute_score(selected: List[Tuple[Subject, FacultyOption]], prefs: PreferencesInput) -> TimetableScore:
+    """Display diagnostics only; solver ranking uses separate lexicographic objectives."""
+    options = [option for _, option in selected]
+    values = _schedule_metrics(options, bool(prefs.mandatoryLunch))
+    travel, known, unknown = _walking_metrics(options)
+    mode = prefs.timePreference
+    mode_penalty = (sum(values["last"].values()) if mode == "morning" else
+                    sum(6 - index for index in values["first"].values()) if mode == "evening" else 0)
+    preferred_day = (prefs.preferredFreeDay or "").strip().upper()[:3]
+    preferred_day_penalty = int(bool(preferred_day and preferred_day in values["last"]))
+    max_gap_penalty = 0
+    if prefs.maxGap is not None:
+        limit = max(0, int(prefs.maxGap))
+        for day in _DAYS_ORDER:
+            indices = {i for option in options for d, start, _, _ in expand_slot(option.slot)
+                       if d == day for i, (period_start, _) in enumerate(_official_periods()) if start == period_start}
+            for low, high in ((0, 2), (3, 6)):
+                occupied = sorted(i for i in indices if low <= i <= high)
+                for left, right in zip(occupied, occupied[1:]):
+                    max_gap_penalty += max(0, right - left - 1 - limit) ** 2
+    walking_penalty = _known_walking_minutes(options) if prefs.walkingPriority else 0
+    display_penalty = (values["gaps"] * 20 + mode_penalty * 5
+                       + preferred_day_penalty * 5 + max_gap_penalty * 3
+                       + values["ab02"] * 2 + values["lunch"] * 2
+                       + min(walking_penalty, 100))
     return TimetableScore(
-        overall=overall,
-        teacherScore=-1.0,  # Removed: manual student selection
-        gapScore=round(gap_score * 100, 2),
-        travelScore=round(travel_score * 100, 2) if travel_score is not None else None,
-        travelKnownTransitions=travel_known,
-        travelUnknownTransitions=travel_unknown,
-        lunchScore=round(lunch_score * 100, 2),
-        morningScore=round(morning_score * 100, 2),
-        difficultyScore=50.0,
-        attendanceScore=50.0,
-        preferenceMatch=round(preference_match * 100, 2),
-        conflictCount=0,
-        teacherDataAvailable=False,
+        overall=round(100/(1+display_penalty), 2),
+        teacherScore=-1.0, gapScore=float(max(0, 100-values["gaps"]*10)),
+        travelScore=round(travel*100, 2) if travel is not None else None,
+        travelKnownTransitions=known, travelUnknownTransitions=unknown,
+        lunchScore=float(max(0, 100-values["lunch"]*25)), morningScore=0.0,
+        difficultyScore=50.0, attendanceScore=50.0,
+        preferenceMatch=float(max(0, 100-mode_penalty*10-preferred_day_penalty*10)), conflictCount=0,
+        teacherDataAvailable=False, ab02Transitions=values["ab02"],
+        lateClassPenalty=values["late"], internalGapPeriods=values["gaps"],
+        isolatedDays=values["isolated"], lunchPenalty=values["lunch"],
+        weekdaysCovered=values["weekdays"],
+        timePreference=mode, timePreferencePenalty=mode_penalty,
+        dayScholarPenalty=0, preferredFreeDayPenalty=preferred_day_penalty,
+        maxGapPenalty=max_gap_penalty,
+        walkingPenalty=walking_penalty,
+        totalWeeklyGaps=values["gaps"], gapsByDay=values["gaps_by_day"],
+        firstClassByDay={day: _official_periods()[index][0] for day, index in values["first"].items()},
+        lastClassByDay={day: _official_periods()[index][1] for day, index in values["last"].items()},
+        zeroGap=values["gaps"] == 0,
     )
 
-
-# ─── grid / course builders ──────────────────────────────────────────────────
 
 def build_grid(selected: List[Tuple[Subject, FacultyOption]]) -> List[TimetableCell]:
     cells = []
@@ -343,6 +249,10 @@ def build_courses(selected: List[Tuple[Subject, FacultyOption]]) -> List[Selecte
             componentType=opt.componentType,
             slots=list(opt.slots),
             seatState=opt.seatState,
+            seatsAvailable=opt.seatsAvailable,
+            availableSeats=opt.availableSeats,
+            totalSeats=opt.totalSeats,
+            classStatus=opt.classStatus,
             venue=opt.venue,
             building=opt.building,
             credits=subj.credits,
@@ -353,425 +263,488 @@ def build_courses(selected: List[Tuple[Subject, FacultyOption]]) -> List[Selecte
     return courses
 
 
-# ─── CP-SAT solution callback ─────────────────────────────────────────────────
-
-class TimetableSolutionCallback(cp_model.CpSolverSolutionCallback):
-    """Collect feasible solutions during enumeration."""
-
-    def __init__(
-        self,
-        choice_vars: List[Any],
-        subjects: List[Subject],
-        option_lists: List[List[FacultyOption]],
-        prefs: PreferencesInput,
-        max_solutions: int = 20,
-    ) -> None:
-        super().__init__()
-        self._choice_vars  = choice_vars
-        self._subjects     = subjects
-        self._option_lists = option_lists
-        self._prefs        = prefs
-        self._max_solutions = max_solutions
-        self.solutions: List[Tuple[List[Tuple[Subject, FacultyOption]], TimetableScore]] = []
-        self.visited = 0
-
-    def _rank_key(self, selected: List[Tuple[Subject, FacultyOption]], score: TimetableScore) -> tuple:
-        meetings = [meeting for _, option in selected for meeting in expand_slot(option.slot)]
-        if self._prefs.timePreference == "morning":
-            # Policy tier first: minimize post-lunch meetings, then sum the
-            # verified end time of each teaching day's final class.
-            late_count = sum(1 for _, start, _, _ in meetings if start >= "13:15")
-            end_by_start = dict(_official_periods())
-            daily_finish_minutes = []
-            for day in _DAYS_ORDER:
-                starts = [start for meeting_day, start, _, _ in meetings if meeting_day == day]
-                if starts:
-                    end = end_by_start.get(max(starts))
-                    if end:
-                        daily_finish_minutes.append(_clock_minutes(end))
-            return (late_count, sum(daily_finish_minutes), -score.overall)
-        if self._prefs.timePreference == "evening":
-            fallback_count = sum(1 for _, start, _, _ in meetings if start < "13:15")
-            late_fallback_count = sum(1 for _, start, _, _ in meetings if start == "10:05")
-            return (fallback_count, late_fallback_count, -score.overall)
-        return (-score.overall,)
-
-    def on_solution_callback(self) -> None:
-        selected = [
-            (self._subjects[i], self._option_lists[i][self.Value(var)])
-            for i, var in enumerate(self._choice_vars)
-        ]
-        score = compute_score(selected, self._prefs)
-        self.visited += 1
-        self.solutions.append((selected, score))
-        self.solutions.sort(key=lambda item: self._rank_key(item[0], item[1]))
-        if len(self.solutions) > self._max_solutions:
-            self.solutions.pop()
-
-
-# ─── main optimizer ──────────────────────────────────────────────────────────
+# â”€â”€â”€ CP-SAT solution callback â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
 
 def optimize(inp: OptimizeInput) -> OptimizeResult:
-    """Run CP-SAT optimizer and return top-N ranked timetables.
-
-    Explicit Modes:
-      PLANNING: Preserves zero-seat and unknown-seat offerings for schedule simulation.
-      LIVE_REGISTRATION: Only confirmed positive seats are eligible.
-
-    Guarantees:
-      - Required courses are never silently dropped; structured infeasibility explanations returned.
-      - Unverified/unknown slots never bypass clash detection (excluded with explicit explanation).
-      - Teacher scoring removed from CP-SAT objective and ranking; student manually chooses faculty.
-    """
-    start_ms = int(time.time() * 1000)
-    prefs  = inp.preferences
-    mode   = (prefs.mode or "LIVE_REGISTRATION").strip().upper()
-    top_n  = min(inp.topN, 20)
-    mandatory_lunch = prefs.mandatoryLunch or False
+    """Optimize complete schedules by sequential CP-SAT lexicographic objectives."""
+    start_ms = int(time.monotonic() * 1000)
+    prefs = inp.preferences
+    mode = (prefs.mode or "LIVE_REGISTRATION").strip().upper()
+    top_n = max(1, min(inp.topN, 20))
+    budget_seconds = 20.0
+    deadline = time.monotonic() + budget_seconds
     selection_map = prefs.selectedOfferings
 
     if not inp.subjects:
-        return OptimizeResult(
-            timetables=[],
-            durationMs=0,
-            feasibleCount=0,
-            mode=mode,
-            infeasibleExplanation="No subjects provided for optimization."
-        )
+        return OptimizeResult(timetables=[], durationMs=0, feasibleCount=0, mode=mode,
+                              infeasibleExplanation="No subjects provided for optimization.")
 
+    selected_by_code: Dict[str, FacultyOption] = {}
     selection_errors: List[Dict[str, Any]] = []
-    selected_options: List[Tuple[Subject, FacultyOption]] = []
     if selection_map is not None:
-        by_code = {s.courseCode.upper(): s for s in inp.subjects}
-        normalized_selection = {str(code).upper(): offering_id for code, offering_id in selection_map.items()}
-        for code in selection_map:
-            if code.upper() not in by_code:
-                selection_errors.append({"courseCode": code, "reason": "UNKNOWN_COURSE"})
-        for code, selected_id in normalized_selection.items():
-            subj = by_code.get(code)
-            if subj is None:
+        by_code = {subject.courseCode.upper(): subject for subject in inp.subjects}
+        for raw_code, offering_id in selection_map.items():
+            code = str(raw_code).upper()
+            subject = by_code.get(code)
+            if subject is None:
+                selection_errors.append({"courseCode": raw_code, "reason": "UNKNOWN_COURSE"})
                 continue
-            matches = [o for o in subj.options if o.offeringId == selected_id]
+            matches = [option for option in subject.options if option.offeringId == offering_id]
             if len(matches) != 1:
-                selection_errors.append({
-                    "courseCode": subj.courseCode,
-                    "offeringId": selected_id,
-                    "reason": "UNKNOWN_OFFERING" if not matches else "AMBIGUOUS_OFFERING",
-                })
+                selection_errors.append({"courseCode": subject.courseCode, "offeringId": offering_id,
+                    "reason": "UNKNOWN_OFFERING" if not matches else "AMBIGUOUS_OFFERING"})
             else:
-                selected_options.append((subj, matches[0]))
-        if selection_errors:
-            return OptimizeResult(
-                timetables=[], durationMs=int(time.time() * 1000) - start_ms,
-                feasibleCount=0, mode=mode, selectionValid=False,
-                selectionErrors=selection_errors,
-                infeasibleExplanation="One or more locked offerings could not be validated. Refresh the course data and review those selections.",
-            )
+                selected_by_code[code] = matches[0]
+    if selection_errors:
+        return OptimizeResult(timetables=[], durationMs=0, feasibleCount=0, mode=mode,
+            selectionValid=False, selectionErrors=selection_errors,
+            infeasibleExplanation="One or more locked offerings could not be validated.")
 
-    # ── Stage 1: Validate slots and filter by mode ────────────────────────────
-    filtered_subjects: List[Subject] = []
-    excluded_offerings: List[Dict[str, Any]] = []
+    filtered: List[Subject] = []
+    excluded: List[Dict[str, Any]] = []
     infeasible_courses: List[str] = []
-
-    selection_by_code = {s.courseCode.upper(): opt for s, opt in selected_options}
-    for s in inp.subjects:
-        valid_options: List[FacultyOption] = []
-        locked_option = selection_by_code.get(s.courseCode.upper())
-        candidate_options = [locked_option] if locked_option is not None else s.options
-        for opt in candidate_options:
-            if not opt.facultyName or not opt.facultyName.strip():
-                excluded_offerings.append({
-                    "courseCode": s.courseCode,
-                    "facultyName": None,
-                    "slot": opt.rawSlot or opt.slot,
-                    "reason": "Faculty name is missing; offering cannot be selected by the student."
-                })
-                continue
-            # 1. Slot safety: unverified or malformed slots cannot bypass clash detection
-            atomic_slots = opt.slots if opt.slots else [x.strip() for x in re.split(r"[+,/\s]+", opt.slot) if x.strip()]
-            has_unverified = (
-                opt.slotVerificationStatus in ("CONTAINS_UNVERIFIED", "MISSING_OR_INVALID")
-                or not atomic_slots
-                or any(t not in DataStore.slot_times for t in atomic_slots)
-            )
-            if has_unverified:
-                excluded_offerings.append({
-                    "courseCode": s.courseCode,
-                    "facultyName": opt.facultyName,
-                    "slot": opt.slot,
-                    "reason": "Unverified or malformed slot code cannot be safely verified for timetable clash detection"
-                })
-                continue
-
-            # Evening policy has a hard morning boundary. Combined offerings
-            # containing any 08:30 meeting are not eligible.
-            if prefs.timePreference == "evening" and any(start == "08:30" for _, start, _, _ in expand_slot(opt.slot)):
-                excluded_offerings.append({
-                    "courseCode": s.courseCode, "facultyName": opt.facultyName,
-                    "slot": opt.slot,
-                    "reason": "The Evening policy excludes offerings containing an 08:30 AM class.",
-                })
-                continue
-
-            # 2. Seat availability by mode
-            if mode == "LIVE_REGISTRATION":
-                if (opt.seatsAvailable is not None and opt.seatsAvailable <= 0) or opt.seatState == "FULL":
-                    excluded_offerings.append({
-                        "courseCode": s.courseCode,
-                        "facultyName": opt.facultyName,
-                        "slot": opt.slot,
-                        "reason": "No seats available (LIVE_REGISTRATION mode)"
-                    })
-                    continue
-                if opt.seatState == "UNKNOWN" or opt.seatsAvailable is None:
-                    excluded_offerings.append({
-                        "courseCode": s.courseCode,
-                        "facultyName": opt.facultyName,
-                        "slot": opt.slot,
-                        "reason": "Unknown seat count cannot be confirmed available (LIVE_REGISTRATION mode)"
-                    })
-                    continue
+    for subject in inp.subjects:
+        locked = selected_by_code.get(subject.courseCode.upper())
+        candidates = [locked] if locked is not None else subject.options
+        eligible: List[FacultyOption] = []
+        for option in candidates:
+            reason = None
+            atomic = option.slots or [part.strip().upper() for part in re.split(r"[+,/\s]+", option.slot) if part.strip()]
+            try:
+                expanded = expand_slot(option.slot)
+                mapped_codes = [code for _, _, _, code in expanded]
+            except ValueError as error:
+                expanded = []
+                mapped_codes = []
+                slot_error = str(error)
             else:
-                # PLANNING mode: retain 0-seat and unknown options for pre-registration simulation
-                pass
-
-            valid_options.append(opt)
-
-        if not valid_options:
-            infeasible_courses.append(s.courseCode)
+                slot_error = ""
+            if not option.facultyName or not option.facultyName.strip():
+                reason = "Faculty name is missing."
+            elif (option.slotVerificationStatus in ("CONTAINS_UNVERIFIED", "MISSING_OR_INVALID")
+                  or not atomic or any(code not in DataStore.slot_times for code in atomic)
+                  or not expanded or set(atomic) != set(mapped_codes)):
+                reason = f"Offering has an unverified or invalid slot. {slot_error}".strip()
+            elif prefs.timePreference == "evening" and any(start == "08:30" for _, start, _, _ in expanded):
+                reason = "Evening mode excludes offerings containing an 08:30 AM class."
+            elif mode == "LIVE_REGISTRATION" and (
+                option.seatState in ("UNKNOWN", "FULL") or option.seatsAvailable is None or option.seatsAvailable <= 0
+            ):
+                reason = "Live registration requires a known positive available seat count."
+            if reason:
+                excluded.append({"courseCode": subject.courseCode, "offeringId": option.offeringId,
+                    "facultyName": option.facultyName, "slot": option.slot, "reason": reason})
+            else:
+                eligible.append(option)
+        if not eligible:
+            infeasible_courses.append(subject.courseCode)
         else:
-            filtered_subjects.append(Subject(
-                courseCode=s.courseCode,
-                courseName=s.courseName,
-                category=s.category,
-                credits=s.credits,
-                courseType=s.courseType,
-                options=valid_options
-            ))
-
-    # If any required course has no compatible offerings, do NOT silently drop it!
+            filtered.append(subject.model_copy(update={"options": eligible}))
     if infeasible_courses:
-        explanation = (
-            f"Cannot schedule timetable: required course(s) {', '.join(infeasible_courses)} have no available "
-            f"or verified offerings in {mode} mode."
-        )
-        return OptimizeResult(
-            timetables=[],
-            durationMs=int(time.time() * 1000) - start_ms,
-            feasibleCount=0,
-            mode=mode,
-            infeasibleExplanation=explanation,
-            infeasibleCourses=infeasible_courses,
-            excludedOfferings=excluded_offerings,
-            selectionValid=(False if selection_map is not None else None),
-            selectionErrors=([
-                {"courseCode": code, "reason": "OFFERING_NOT_ELIGIBLE"}
-                for code in infeasible_courses if code.upper() in selection_by_code
-            ] if selection_map is not None else []),
-        )
+        locked_codes = {code.upper() for code in selected_by_code}
+        errors = [{"courseCode": code, "offeringId": selected_by_code[code.upper()].offeringId,
+                   "reason": ("EVENING_0830_EXCLUDED" if prefs.timePreference == "evening" and any(
+                       start == "08:30" for _, start, _, _ in expand_slot(selected_by_code[code.upper()].slot))
+                       else "OFFERING_NOT_ELIGIBLE")}
+                  for code in infeasible_courses if code.upper() in locked_codes]
+        evening_excluded_courses = [code for code in infeasible_courses if any(
+            item["courseCode"] == code and item["reason"] == "Evening mode excludes offerings containing an 08:30 AM class."
+            for item in excluded)] if prefs.timePreference == "evening" else []
+        specific_evening_message = bool(evening_excluded_courses)
+        return OptimizeResult(timetables=[], durationMs=int(time.monotonic()*1000)-start_ms,
+            feasibleCount=0, mode=mode,
+            infeasibleExplanation=(
+                f"Cannot schedule {', '.join(evening_excluded_courses)} in Evening mode because the eligible offerings contain an 08:30 AM class, which Evening mode excludes. Select another offering or change the time preference."
+                if specific_evening_message else
+                f"Cannot schedule timetable: required course(s) {', '.join(infeasible_courses)} have no available or verified offerings in {mode} mode."
+            ),
+            infeasibleCourses=infeasible_courses, excludedOfferings=excluded,
+            selectionValid=False if selection_map is not None else None, selectionErrors=errors,
+            optimizationOptimal=True, optimizationNote="Hard eligibility constraints proven infeasible.")
 
-    if not filtered_subjects:
-        return OptimizeResult(
-            timetables=[],
-            durationMs=int(time.time() * 1000) - start_ms,
-            feasibleCount=0,
-            mode=mode,
-            infeasibleExplanation="No valid course offerings available after validation.",
-            excludedOfferings=excluded_offerings
-        )
+    model = cp_model.CpModel()
+    periods = _official_periods()
+    period_index = {start: i for i, (start, _) in enumerate(periods)}
+    option_lists = [subject.options for subject in filtered]
+    selected_literals: List[List[Any]] = []
+    event_literals: List[Tuple[int, int, FacultyOption, Any]] = []
+    occupancy_terms: Dict[Tuple[str, int], List[Any]] = {(day, i): [] for day in _DAYS_ORDER for i in range(len(periods))}
+    for si, options in enumerate(option_lists):
+        literals = [model.NewBoolVar(f"pick_{si}_{oi}") for oi in range(len(options))]
+        model.AddExactlyOne(literals)
+        selected_literals.append(literals)
+        for oi, option in enumerate(options):
+            for day, start, end, _ in expand_slot(option.slot):
+                if start in period_index:
+                    pi = period_index[start]
+                    occupancy_terms[(day, pi)].append(literals[oi])
+                    event_literals.append((si, pi, option, literals[oi]))
 
-    model        = cp_model.CpModel()
-    n            = len(filtered_subjects)
-    option_lists = [s.options for s in filtered_subjects]
+    # Hard clashes between distinct course offerings.
+    for i in range(len(filtered)):
+        for j in range(i + 1, len(filtered)):
+            for oi, left in enumerate(option_lists[i]):
+                for oj, right in enumerate(option_lists[j]):
+                    if slots_clash(left.slot, right.slot):
+                        model.AddBoolOr([selected_literals[i][oi].Not(), selected_literals[j][oj].Not()])
 
-    # ── Decision variables ────────────────────────────────────────────────────
-    choice_vars = [
-        model.NewIntVar(0, len(option_lists[i]) - 1, f"choice_{i}")
-        for i in range(n)
-    ]
+    occupied: Dict[Tuple[str, int], Any] = {}
+    for key, terms in occupancy_terms.items():
+        value = model.NewBoolVar(f"occupied_{key[0]}_{key[1]}")
+        if terms:
+            model.AddMaxEquality(value, terms)
+        else:
+            model.Add(value == 0)
+        occupied[key] = value
 
-    # ── Stage 2: slot-clash hard constraint ───────────────────────────────────
-    for i1 in range(n):
-        for i2 in range(i1 + 1, n):
-            for j1, opt1 in enumerate(option_lists[i1]):
-                for j2, opt2 in enumerate(option_lists[i2]):
-                    if slots_clash(opt1.slot, opt2.slot):
-                        b1 = model.NewBoolVar(f"c_{i1}_{j1}_{i2}_{j2}_a")
-                        b2 = model.NewBoolVar(f"c_{i1}_{j1}_{i2}_{j2}_b")
-                        model.Add(choice_vars[i1] == j1).OnlyEnforceIf(b1)
-                        model.Add(choice_vars[i1] != j1).OnlyEnforceIf(b1.Not())
-                        model.Add(choice_vars[i2] == j2).OnlyEnforceIf(b2)
-                        model.Add(choice_vars[i2] != j2).OnlyEnforceIf(b2.Not())
-                        model.AddBoolOr([b1.Not(), b2.Not()])
+    def conjunction(terms: List[Any], name: str) -> Any:
+        result = model.NewBoolVar(name)
+        model.AddBoolAnd(terms).OnlyEnforceIf(result)
+        model.AddBoolOr([term.Not() for term in terms] + [result])
+        return result
 
-    # ── Complete-assignment search ─────────────────────────────────
-    # Enumerate feasible choices and rank by the complete timetable score.
-    # No truncated CP-SAT objective pool can discard a globally better result.
+    ab02_terms: List[Any] = []
+    walking_terms: List[Any] = []
+    for a in range(len(event_literals)):
+        for b in range(a + 1, len(event_literals)):
+            si, first_pi, first_option, first_lit = event_literals[a]
+            sj, second_pi, second_option, second_lit = event_literals[b]
+            if si == sj or first_pi == second_pi:
+                continue
+            if first_pi < second_pi:
+                pi, pj, left, right = first_pi, second_pi, first_option, second_option
+                left_lit, right_lit = first_lit, second_lit
+            else:
+                pi, pj, left, right = second_pi, first_pi, second_option, first_option
+                left_lit, right_lit = second_lit, first_lit
+            for day in _DAYS_ORDER:
+                left_meet = any(d == day and period_index.get(st) == pi for d, st, _, _ in expand_slot(left.slot))
+                right_meet = any(d == day and period_index.get(st) == pj for d, st, _, _ in expand_slot(right.slot))
+                if not (left_meet and right_meet):
+                    continue
+                between = [occupied[(day, k)] for k in range(pi + 1, pj)]
+                lb, rb = _known_building(left.building), _known_building(right.building)
+                travel = DataStore.get_walking_minutes(lb, rb) if lb and rb else None
+                available = _clock_minutes(periods[pj][0]) - _clock_minutes(periods[pi][1])
+                if travel is not None and travel > available:
+                    model.AddBoolOr([left_lit.Not(), right_lit.Not()] + between)
+                if prefs.walkingPriority and travel is not None:
+                    walking_terms.append(int(round(travel * 10)) * conjunction([left_lit, right_lit] +
+                        [term.Not() for term in between], f"walk_{si}_{pi}_{sj}_{pj}_{len(walking_terms)}"))
+                if lb and rb and ((lb == "AB02" and rb in {"AB01", "AR", "LC"}) or
+                                  (rb == "AB02" and lb in {"AB01", "AR", "LC"})):
+                    ab02_terms.append(conjunction([left_lit, right_lit] +
+                        [term.Not() for term in between], f"ab02_{si}_{pi}_{sj}_{pj}_{len(ab02_terms)}"))
+
+    gap_terms = []
+    max_gap_terms = []
+    isolated_terms = []
+    lunch_terms = []
+    weekday_active = []
+    afternoon_terms = []
+    finish_terms = []
+    evening_terms = []
+    preferred_day_terms = []
+    preferred_day = (prefs.preferredFreeDay or "").strip().upper()[:3]
+    max_gap = max(0, int(prefs.maxGap if prefs.maxGap is not None else 2))
+    day_last_literals: Dict[str, List[Tuple[int, Any]]] = {}
+    day_first_literals: Dict[str, List[Tuple[int, Any]]] = {}
+    for day in _DAYS_ORDER:
+        day_occ = [occupied[(day, i)] for i in range(len(periods))]
+        for session_start, session_end in ((0, 2), (3, 6)):
+            for i in range(session_start, session_end + 1):
+                for j in range(i + 1, session_end + 1):
+                    segment = [day_occ[i], day_occ[j]] + [day_occ[k].Not() for k in range(i + 1, j)]
+                    gap = conjunction(segment, f"gap_{day}_{i}_{j}")
+                    gap_terms.append((j - i - 1) * gap)
+                    if j - i - 1 > max_gap:
+                        max_gap_terms.append(((j - i - 1 - max_gap) ** 2) * gap)
+        active = model.NewBoolVar(f"active_{day}")
+        model.AddMaxEquality(active, day_occ)
+        if day in _DAYS_ORDER[:5]:
+            weekday_active.append(active)
+        if preferred_day and day == preferred_day:
+            preferred_day_terms.append(active)
+
+        last_for_day = []
+        first_for_day = []
+        for i in range(len(periods)):
+            last = conjunction([day_occ[i]] + [day_occ[k].Not() for k in range(i + 1, len(periods))], f"last_{day}_{i}")
+            first = conjunction([day_occ[i]] + [day_occ[k].Not() for k in range(0, i)], f"first_{day}_{i}")
+            last_for_day.append((i, last))
+            first_for_day.append((i, first))
+        day_last_literals[day] = last_for_day
+        day_first_literals[day] = first_for_day
+        if prefs.timePreference == "morning":
+            afternoon_terms.extend(day_occ[i] for i in range(3, len(periods)))
+            finish_terms.extend(i * literal for i, literal in last_for_day)
+        elif prefs.timePreference == "evening":
+            evening_terms.extend((len(periods) - 1 - i) * literal for i, literal in first_for_day)
+        single = model.NewBoolVar(f"isolated_{day}")
+        model.Add(sum(day_occ) == 1).OnlyEnforceIf(single)
+        model.Add(sum(day_occ) != 1).OnlyEnforceIf(single.Not())
+        isolated_terms.append(single)
+        if prefs.mandatoryLunch:
+            lunch_terms.extend([day_occ[2], day_occ[3]])
+            lunch_terms.append(conjunction([day_occ[2], day_occ[3]], f"lunch_pair_{day}"))
+
+    objectives = [("weekly continuity", sum(gap_terms))]
+    if prefs.timePreference == "morning":
+        objectives.extend([
+            ("morning afternoon-period count", sum(afternoon_terms)),
+            ("morning daily finish time", sum(finish_terms)),
+        ])
+    elif prefs.timePreference == "evening":
+        objectives.append(("evening later-start preference", sum(evening_terms)))
+    if preferred_day:
+        objectives.append(("preferred day off", sum(preferred_day_terms)))
+    objectives.extend([
+        ("maximum internal gap preference", sum(max_gap_terms)),
+        ("known walking time", sum(walking_terms)),
+        ("AB02 transition count", sum(ab02_terms)),
+        ("isolated days", sum(isolated_terms)),
+        ("lunch occupancy", sum(lunch_terms)),
+        ("weekday coverage", 5 - sum(weekday_active)),
+    ])
     solver = cp_model.CpSolver()
-    solver.parameters.max_time_in_seconds = 8.0
     solver.parameters.num_workers = 1
-    solver.parameters.enumerate_all_solutions = True
-    callback = TimetableSolutionCallback(choice_vars, filtered_subjects, option_lists, prefs, max_solutions=top_n)
-    status = solver.Solve(model, callback)
-    all_solutions = callback.solutions
-    optimization_optimal = status == cp_model.OPTIMAL
-
-    duration_ms = int(time.time() * 1000) - start_ms
-
-    if not all_solutions:
-        selection_conflicts = []
-        if selection_map is not None:
-            for i, (left_subject, left_opt) in enumerate(selected_options):
-                for right_subject, right_opt in selected_options[i + 1:]:
-                    if slots_clash(left_opt.slot, right_opt.slot):
-                        left_slots = left_opt.slots or [x.strip() for x in re.split(r"[+,/\s]+", left_opt.slot) if x.strip()]
-                        right_slots = right_opt.slots or [x.strip() for x in re.split(r"[+,/\s]+", right_opt.slot) if x.strip()]
-                        selection_conflicts.append({
-                            "courseCodes": [left_subject.courseCode, right_subject.courseCode],
-                            "offeringIds": [left_opt.offeringId, right_opt.offeringId],
-                            "slots": sorted(set(left_slots).intersection(right_slots)),
-                            "reason": "SLOT_CLASH",
-                        })
-        return OptimizeResult(
-            timetables=[],
-            durationMs=duration_ms,
-            feasibleCount=0,
-            mode=mode,
-            infeasibleExplanation="No clash-free timetable combination exists across all requested courses and slot constraints.",
-            excludedOfferings=excluded_offerings,
-            selectionValid=(not selection_conflicts if selection_map is not None else None),
-            selectionConflicts=selection_conflicts,
-        )
-
-    all_solutions.sort(key=lambda item: callback._rank_key(item[0], item[1]))
-
-    timetables: List[RankedTimetable] = []
-    for selected, score in all_solutions:
-        candidate = RankedTimetable(
-            rank=len(timetables) + 1,
-            score=score,
-            grid=build_grid(selected),
-            courses=build_courses(selected),
-        )
-        if _schedule_final_valid(candidate, inp):
-            timetables.append(candidate)
-        if len(timetables) >= top_n:
+    solver.parameters.random_seed = 0
+    incumbent: Optional[Tuple[List[Tuple[Subject, FacultyOption]], TimetableScore]] = None
+    best_prefix_model = None
+    all_stages_optimal = True
+    note = None
+    continuity_optimum: Optional[int] = None
+    for label, objective in objectives:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            all_stages_optimal = False
+            note = f"Time limit reached before proving the {label} objective."
             break
+        solver.parameters.max_time_in_seconds = remaining
+        model.Minimize(objective)
+        status = solver.Solve(model)
+        if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+            if status == cp_model.INFEASIBLE:
+                conflicts: List[Dict[str, Any]] = []
+                locked = [(subject, selected_by_code[subject.courseCode.upper()])
+                          for subject in inp.subjects if subject.courseCode.upper() in selected_by_code]
+                for index, (left_subject, left_option) in enumerate(locked):
+                    for right_subject, right_option in locked[index + 1:]:
+                        if slots_clash(left_option.slot, right_option.slot):
+                            left_slots = left_option.slots or left_option.slot.split("+")
+                            right_slots = right_option.slots or right_option.slot.split("+")
+                            conflicts.append({"courseCodes": [left_subject.courseCode, right_subject.courseCode],
+                                "offeringIds": [left_option.offeringId, right_option.offeringId],
+                                "slots": sorted(set(left_slots).intersection(right_slots)), "reason": "SLOT_CLASH"})
+                return OptimizeResult(timetables=[], durationMs=int(time.monotonic()*1000)-start_ms,
+                    feasibleCount=0, mode=mode, infeasibleExplanation="No complete timetable satisfies the hard scheduling and travel constraints.",
+                    excludedOfferings=excluded, selectionValid=(False if conflicts else (True if selection_map is not None else None)),
+                    selectionConflicts=conflicts, optimizationOptimal=True, optimizationNote="Hard constraints proven infeasible.")
+            all_stages_optimal = False
+            note = f"Optimization incomplete while solving {label}; no lower-priority policy relaxation was applied."
+            break
+        chosen = [(filtered[i], option_lists[i][next(j for j, lit in enumerate(lits) if solver.Value(lit))])
+                  for i, lits in enumerate(selected_literals)]
+        incumbent = (chosen, compute_score(chosen, prefs))
+        if status != cp_model.OPTIMAL:
+            all_stages_optimal = False
+            note = f"Time limit reached before proving the {label} objective optimum."
+            break
+        optimum = int(round(solver.ObjectiveValue()))
+        if label == "weekly continuity":
+            continuity_optimum = optimum
+        model.Add(objective == optimum)
+        model.ClearObjective()
+        mode_stage_finished = (label == "morning daily finish time" if prefs.timePreference == "morning" else
+                               label == "evening later-start preference" if prefs.timePreference == "evening" else
+                               label == "weekly continuity")
+        if mode_stage_finished:
+            best_prefix_model = model.Clone()
+
+    if incumbent is None:
+        return OptimizeResult(timetables=[], durationMs=int(time.monotonic()*1000)-start_ms,
+            feasibleCount=0, mode=mode, infeasibleExplanation=note or "Optimization did not find a complete timetable.",
+            excludedOfferings=excluded, optimizationOptimal=False, optimizationNote=note)
+
+    # Enumeration uses the fixed lexicographic optimum. Reuse a compact callback over the one-hot variables.
+    class Collector(cp_model.CpSolverSolutionCallback):
+        def __init__(self):
+            super().__init__(); self.visited = 0; self.solutions = []
+        def on_solution_callback(self):
+            chosen = [(filtered[i], option_lists[i][next(j for j, lit in enumerate(selected_literals[i]) if self.Value(lit))])
+                      for i in range(len(filtered))]
+            signature = tuple((subject.courseCode, repr((option.offeringId, option.facultyName, option.slot,
+                tuple(option.slots), option.venue, option.building, option.componentType, option.seatState,
+                option.seatsAvailable, option.availableSeats, option.totalSeats, option.classStatus)))
+                for subject, option in chosen)
+            if any(existing[2] == signature for existing in self.solutions):
+                return
+            self.visited += 1
+            score = compute_score(chosen, prefs)
+            self.solutions.append((chosen, score, signature))
+            self.solutions.sort(key=lambda item: (item[1].preferredFreeDayPenalty,
+                item[1].maxGapPenalty, item[1].walkingPenalty,
+                item[1].ab02Transitions, item[1].isolatedDays, item[1].lunchPenalty,
+                5-item[1].weekdaysCovered,
+                tuple((subject.courseCode, option.offeringId or "") for subject, option in item[0])))
+            self.solutions = self.solutions[:top_n]
+    collector = Collector()
+    enum_status = cp_model.UNKNOWN
+    remaining = deadline - time.monotonic()
+    if best_prefix_model is not None and remaining > 0:
+        tier_literals = [[best_prefix_model.GetBoolVarFromProtoIndex(lit.Index()) for lit in group]
+                         for group in selected_literals]
+        # The collector uses the original variables only for callback identity, so
+        # bind it to the equivalent literals in the cloned minimum-AB02 model.
+        original_literals = selected_literals
+        selected_literals = tier_literals
+        solver.parameters.max_time_in_seconds = remaining
+        solver.parameters.enumerate_all_solutions = True
+        enum_status = solver.Solve(best_prefix_model, collector)
+        selected_literals = original_literals
+    else:
+        fallback_signature = tuple((subject.courseCode, repr((option.offeringId, option.facultyName, option.slot,
+            tuple(option.slots), option.venue, option.building, option.componentType, option.seatState,
+            option.seatsAvailable, option.availableSeats, option.totalSeats, option.classStatus)))
+            for subject, option in incumbent[0])
+        collector.solutions = [(incumbent[0], incumbent[1], fallback_signature)]
+        collector.visited = 1
+    enumeration_complete = enum_status == cp_model.OPTIMAL
+    if enumeration_complete and best_prefix_model is not None:
+        # Exhaustive ranking of the proven continuity/time tier also proves
+        # every later lexicographic objective, even if a staged solve timed out.
+        all_stages_optimal = True
+        note = None
+    elif not enumeration_complete:
+        if best_prefix_model is None:
+            note = f"{note or 'The best continuity/time tier was not proven; the returned feasible schedule may not be globally optimal.'} Alternative enumeration did not complete; optimization is incomplete."
+        else:
+            note = "The best proven continuity/time tier is fixed, but enumeration was interrupted; lower-priority ranking and alternatives may be incomplete."
+
+    # Preserve the fully optimized incumbent even if tier enumeration ended early.
+    incumbent_signature = tuple((subject.courseCode, repr((option.offeringId, option.facultyName, option.slot,
+        tuple(option.slots), option.venue, option.building, option.componentType, option.seatState,
+        option.seatsAvailable, option.availableSeats, option.totalSeats, option.classStatus)))
+        for subject, option in incumbent[0])
+    if not any(item[2] == incumbent_signature for item in collector.solutions):
+        collector.solutions.append((incumbent[0], incumbent[1], incumbent_signature))
+    collector.solutions.sort(key=lambda item: (item[1].preferredFreeDayPenalty,
+        item[1].maxGapPenalty, item[1].walkingPenalty,
+        item[1].ab02Transitions, item[1].isolatedDays, item[1].lunchPenalty,
+        5-item[1].weekdaysCovered, item[2]))
+    collector.solutions = collector.solutions[:top_n]
+
+    timetables = []
+    validated_count = 0
+    for chosen, score, _ in collector.solutions:
+        candidate = RankedTimetable(rank=len(timetables)+1, score=score,
+            grid=build_grid(chosen), courses=build_courses(chosen))
+        if _schedule_final_valid(candidate, inp):
+            validated_count += 1
+            timetables.append(candidate)
     if not timetables:
-        return OptimizeResult(
-            timetables=[], durationMs=duration_ms, feasibleCount=0, mode=mode,
-            infeasibleExplanation="No candidate timetable passed final independent validation.",
-            excludedOfferings=excluded_offerings,
-            selectionValid=(False if selection_map is not None else None),
-        )
-
+        return OptimizeResult(timetables=[], durationMs=int(time.monotonic()*1000)-start_ms,
+            feasibleCount=collector.visited, mode=mode,
+            infeasibleExplanation="No candidate timetable passed independent validation.",
+            excludedOfferings=excluded, optimizationOptimal=False, optimizationNote=note)
+    if continuity_optimum is not None and continuity_optimum > 0 and note is None:
+        note = (f"No zero-gap timetable is feasible with the selected courses, eligible offerings, and hard constraints. "
+                f"These options have the proven minimum of {continuity_optimum} weekly internal gap(s).")
+    returned_meetings = [meeting for timetable in timetables for course in timetable.courses
+                         for meeting in expand_slot(course.slot)]
     lunch_note = None
-    if mandatory_lunch:
-        has_after_period = any(
-            start == "13:15"
-            for timetable in timetables
-            for course in timetable.courses
-            for _, start, _, _ in expand_slot(course.slot)
+    if prefs.mandatoryLunch and any(start in ("11:40", "13:15") for _, start, _, _ in returned_meetings):
+        lunch_note = "Returned alternatives use an 11:40 AM or 1:15 PM class because the lunch preference is soft."
+        paired_day = any(
+            {"11:40", "13:15"}.issubset({start for course in timetable.courses
+                for day, start, _, _ in expand_slot(course.slot) if day == target_day})
+            for timetable in timetables for target_day in _DAYS_ORDER
         )
-        if has_after_period:
-            has_paired_day = False
-            for timetable in timetables:
-                starts_by_day: Dict[str, set[str]] = {}
-                for course in timetable.courses:
-                    for day, start, _, _ in expand_slot(course.slot):
-                        starts_by_day.setdefault(day, set()).add(start)
-                has_paired_day = has_paired_day or any(
-                    {"11:40", "13:15"}.issubset(starts) for starts in starts_by_day.values()
-                )
-            lunch_note = (
-                "Some returned options include a 1:15–2:45 PM class because lunch is a soft preference; "
-                "the optimizer keeps it eligible and compares it with the rest of the schedule."
-            )
-            if has_paired_day:
-                lunch_note += " Options that also use 11:40–1:10 PM on that day receive an additional lunch score cost."
-
+        if paired_day:
+            lunch_note += " Some returned alternatives also use 11:40 AM on that day."
     policy_fallback_note = None
-    selected_starts = [start for timetable in timetables for course in timetable.courses for _, start, _, _ in expand_slot(course.slot)]
-    if prefs.timePreference == "morning" and any(start >= "13:15" for start in selected_starts):
-        policy_fallback_note = "At least one returned Morning alternative includes a post-lunch meeting. The returned alternatives are ranked by the Morning policy; some may fit the before-lunch preference."
-    elif prefs.timePreference == "evening" and any(start < "13:15" for start in selected_starts):
-        policy_fallback_note = "At least one returned Evening alternative uses an earlier-than-13:15 fallback; 08:30 remains excluded. The returned alternatives are ranked by the Evening fallback policy."
-
-    return OptimizeResult(
-        timetables=timetables,
-        durationMs=duration_ms,
-        # This is the number visited, not the number returned. It is the total
-        # feasible count only when optimizationOptimal is true.
-        feasibleCount=callback.visited,
-        mode=mode,
-        excludedOfferings=excluded_offerings,
-        selectionValid=(True if selection_map is not None else None),
-        lunchPreferenceNote=lunch_note,
-        optimizationOptimal=optimization_optimal,
-        policyFallbackNote=policy_fallback_note,
-    )
+    if prefs.timePreference == "morning" and any(start >= "13:15" for _, start, _, _ in returned_meetings):
+        policy_fallback_note = "Some returned Morning alternatives include post-lunch classes; alternatives are ranked by fewer afternoon periods, then earlier daily finishes."
+    elif prefs.timePreference == "evening" and any(start < "13:15" for _, start, _, _ in returned_meetings):
+        policy_fallback_note = "Some returned Evening alternatives start before 1:15 PM; Evening mode favors later starts among eligible schedules, and 08:30 AM classes are excluded."
+    return OptimizeResult(timetables=timetables, durationMs=int(time.monotonic()*1000)-start_ms,
+        feasibleCount=collector.visited, mode=mode, excludedOfferings=excluded,
+        selectionValid=True if selection_map is not None else None,
+        lunchPreferenceNote=lunch_note, policyFallbackNote=policy_fallback_note,
+        optimizationOptimal=all_stages_optimal and enumeration_complete,
+        optimizationNote=note, enumerationComplete=enumeration_complete)
 
 
 def _schedule_final_valid(timetable: RankedTimetable, inp: OptimizeInput) -> bool:
-    """Independently validate completeness, offering eligibility, slots, and clashes."""
-    prefs = inp.preferences
-    mode = (prefs.mode or "LIVE_REGISTRATION").strip().upper()
-    actual_codes = [course.courseCode.upper() for course in timetable.courses]
-    expected_codes = [subject.courseCode.upper() for subject in inp.subjects]
-    if len(actual_codes) != len(set(actual_codes)) or set(actual_codes) != set(expected_codes):
+    """Independently verify completeness, exact offerings, seats, clashes and known travel."""
+    mode = (inp.preferences.mode or "LIVE_REGISTRATION").upper()
+    expected = {subject.courseCode.upper(): subject for subject in inp.subjects}
+    actual = [course.courseCode.upper() for course in timetable.courses]
+    if len(actual) != len(set(actual)) or set(actual) != set(expected):
         return False
-
-    slots: List[str] = []
-    locked_selections = {str(code).upper(): offering_id for code, offering_id in (prefs.selectedOfferings or {}).items()}
-    if any(code not in expected_codes for code in locked_selections):
+    locks = {str(code).upper(): offering_id for code, offering_id in (inp.preferences.selectedOfferings or {}).items()}
+    if any(code not in expected for code in locks):
         return False
+    chosen_options = []
     for course in timetable.courses:
-        slots.append(course.slot)
-        subject = next((item for item in inp.subjects if item.courseCode.upper() == course.courseCode.upper()), None)
-        if subject is None:
+        subject = expected[course.courseCode.upper()]
+        matches = [option for option in subject.options if option.offeringId == course.offeringId] if course.offeringId else [
+            option for option in subject.options if option.slot == course.slot and option.facultyName == course.facultyName]
+        if len(matches) != 1:
             return False
-        if course.offeringId:
-            matching_offerings = [option for option in subject.options if option.offeringId == course.offeringId]
-        else:
-            matching_offerings = [option for option in subject.options if (
-                option.slot == course.slot and option.facultyName == course.facultyName
-            )]
-        if len(matching_offerings) != 1:
+        option = matches[0]
+        if locks.get(course.courseCode.upper()) is not None and course.offeringId != locks[course.courseCode.upper()]:
             return False
-        offering = matching_offerings[0]
-        locked_id = locked_selections.get(course.courseCode.upper())
-        if locked_id is not None:
-            # Validate both identity and the serialized offering fields. This
-            # prevents a stale or tampered result from retaining an ID while
-            # substituting another faculty, slot combination, or venue.
-            if course.offeringId != locked_id:
+        if (course.facultyName != option.facultyName or course.slot != option.slot or course.slots != option.slots
+            or course.venue != option.venue or course.building != option.building
+            or course.componentType != option.componentType or course.seatState != option.seatState
+            or course.seatsAvailable != option.seatsAvailable or course.availableSeats != option.availableSeats
+            or course.totalSeats != option.totalSeats or course.classStatus != option.classStatus):
+            return False
+        if option.slotVerificationStatus in ("CONTAINS_UNVERIFIED", "MISSING_OR_INVALID"):
+            return False
+        atomic = option.slots or [part.strip().upper() for part in re.split(r"[+,/\s]+", option.slot) if part.strip()]
+        try:
+            expanded = expand_slot(option.slot)
+        except ValueError:
+            return False
+        mapped_codes = [code for _, _, _, code in expanded]
+        if (not atomic or any(code not in DataStore.slot_times for code in atomic) or not expanded
+                or len(atomic) != len(set(atomic)) or set(atomic) != set(mapped_codes)):
+            return False
+        if mode == "LIVE_REGISTRATION" and (option.seatState in ("UNKNOWN", "FULL")
+                or option.seatsAvailable is None or option.seatsAvailable <= 0):
+            return False
+        if inp.preferences.timePreference == "evening" and any(start == "08:30" for _, start, _, _ in expanded):
+            return False
+        chosen_options.append((course, option))
+    for i, (_, left) in enumerate(chosen_options):
+        for _, right in chosen_options[i+1:]:
+            if slots_clash(left.slot, right.slot):
                 return False
-            if (
-                course.facultyName != offering.facultyName
-                or course.slot != offering.slot
-                or course.slots != offering.slots
-                or course.venue != offering.venue
-                or course.componentType != offering.componentType
-                or course.building != offering.building
-            ):
+    meetings = []
+    for course, option in chosen_options:
+        for day, start, end, _ in expand_slot(option.slot):
+            meetings.append((day, _clock_minutes(start), _clock_minutes(end),
+                             _known_building(option.building), course.courseCode))
+    meetings.sort(key=lambda item: (item[0], item[1]))
+    # Sorted adjacent events have no intervening class. Empty official periods
+    # do not waive a known route check; an actual meeting would be adjacent here.
+    for previous, current in zip(meetings, meetings[1:]):
+        if previous[0] != current[0] or previous[4] == current[4]:
+            continue
+        left, right = previous[3], current[3]
+        if left and right:
+            required = DataStore.get_walking_minutes(left, right)
+            available = current[1] - previous[2]
+            if required is not None and required > available:
                 return False
-        if offering is None or offering.slotVerificationStatus in ("CONTAINS_UNVERIFIED", "MISSING_OR_INVALID"):
-            return False
-        atomic = offering.slots or [part.strip() for part in re.split(r"[+,/\s]+", offering.slot) if part.strip()]
-        if not atomic or any(code not in DataStore.slot_times for code in atomic):
-            return False
-        meetings = expand_slot(offering.slot)
-        if not meetings:
-            return False
-        if prefs.timePreference == "evening" and any(start == "08:30" for _, start, _, _ in meetings):
-            return False
-        if mode == "LIVE_REGISTRATION" and (
-            offering.seatState == "UNKNOWN" or offering.seatState == "FULL" or
-            offering.seatsAvailable is None or offering.seatsAvailable <= 0
-        ):
-            return False
-
-    for index, left in enumerate(slots):
-        if any(slots_clash(left, right) for right in slots[index + 1:]):
+    recomputed = compute_score([(expected[course.courseCode.upper()], option)
+                                for course, option in chosen_options], inp.preferences)
+    reported = timetable.score
+    for field in ("totalWeeklyGaps", "gapsByDay", "firstClassByDay", "lastClassByDay",
+                  "timePreference", "timePreferencePenalty", "dayScholarPenalty",
+                  "preferredFreeDayPenalty", "maxGapPenalty", "lunchPenalty", "zeroGap"):
+        if getattr(reported, field) != getattr(recomputed, field):
             return False
     return True

@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 const firebase = vi.hoisted(() => ({ currentFirebaseIdToken: vi.fn(async () => 'signed-firebase-id-token') }));
 vi.mock('../auth/firebase', () => firebase);
 
-import { checkApiHealth, parseImport } from './client';
+import { checkApiHealth, listSlots, parseImport } from './client';
 
 describe('authenticated API client', () => {
   beforeEach(() => vi.clearAllMocks());
@@ -25,5 +25,15 @@ describe('authenticated API client', () => {
     expect(await checkApiHealth()).toBe(true);
     expect(fetchMock).toHaveBeenCalledWith('/api/healthz');
     expect(firebase.currentFirebaseIdToken).not.toHaveBeenCalled();
+  });
+
+  it('loads the authoritative slot map from the backend API', async () => {
+    const slot = { slotCode: 'A11', day: 'MON', timeStart: '08:30', timeEnd: '10:00', slotType: 'THEORY' };
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ slots: [slot] }), { status: 200 }));
+    vi.stubGlobal('fetch', fetchMock);
+    expect(await listSlots()).toEqual([slot]);
+    expect(fetchMock).toHaveBeenCalledWith('/api/slots', expect.objectContaining({
+      headers: expect.objectContaining({ authorization: 'Bearer signed-firebase-id-token' }),
+    }));
   });
 });

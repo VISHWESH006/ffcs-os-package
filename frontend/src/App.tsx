@@ -6,8 +6,7 @@ import {
   LoaderCircle, LogOut, MapPin, Menu, Printer, Search, Settings2, Sparkles, Trash2,
   Upload, Users, X,
 } from 'lucide-react';
-import { checkApiHealth, deleteSaved, listSaved, optimize, parseImport, saveTimetable } from './api/client';
-import slots from './data/slots.json';
+import { checkApiHealth, deleteSaved, listSaved, listSlots, optimize, parseImport, saveTimetable } from './api/client';
 import type { Course, OfficialSlot, Offering, OptimizeResult, PageId, Preferences, RankedTimetable, SavedTimetableSummary } from './types';
 import { EMPTY_STATE, readStoredState, writeStoredState, type PlannerState } from './utils/storage';
 import { hasCurrentValidation } from './utils/validated-export';
@@ -23,7 +22,8 @@ const NAV: { id: PageId; title: string; icon: typeof LayoutDashboard; group: str
 ];
 const DAY_NAMES: Record<string, string> = { MON: 'Monday', TUE: 'Tuesday', WED: 'Wednesday', THU: 'Thursday', FRI: 'Friday', SAT: 'Saturday' };
 const dayOrder = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
-const defaultPrefs: Preferences = { mode: 'LIVE_REGISTRATION', timePreference: 'balanced', maxGap: 2, maxClassesPerDay: 6, preferredFreeDay: null, avoidEarlyMorning: false, walkingPriority: true, mandatoryLunch: true, dayScholar: false };
+const defaultPrefs: Preferences = { mode: 'LIVE_REGISTRATION', timePreference: 'balanced', maxGap: 2,
+  maxClassesPerDay: 6, preferredFreeDay: null, walkingPriority: true, mandatoryLunch: true };
 
 function usePlanner(uid: string) {
   const [initial] = useState(() => readStoredState(EMPTY_STATE, uid));
@@ -56,6 +56,7 @@ function App() {
   const [saved, setSaved] = useState<SavedTimetableSummary[]>([]);
   const [savedLoaded, setSavedLoaded] = useState(false);
   const [apiReady, setApiReady] = useState<boolean | null>(null);
+  const [officialSlots, setOfficialSlots] = useState<OfficialSlot[]>([]);
   const [search, setSearch] = useState('');
   const [courseFilter, setCourseFilter] = useState('All courses');
   const [expandedCourse, setExpandedCourse] = useState<string | null>(null);
@@ -84,6 +85,7 @@ function App() {
 
   useEffect(() => {
     checkApiHealth().then(setApiReady);
+    listSlots().then(setOfficialSlots).catch(error => setNotice({ type: 'error', text: `Could not load the official slot map: ${error.message}` }));
   }, []);
 
   useEffect(() => { trackPageView(page); }, [page]);
@@ -285,11 +287,14 @@ function App() {
             const offeringLabel = offering
               ? ` (${[offering.facultyName, offering.slot].filter(Boolean).join(' · ')})`
               : '';
-            return `The selected offering for ${code}${offeringLabel} cannot be used: ${detail}. Change planning mode or select another offering.`;
+            const recovery = error.reason === 'EVENING_0830_EXCLUDED'
+              ? 'Change the time preference to Morning or Balanced, or select another offering.'
+              : 'Change planning mode or select another offering.';
+            return `The selected offering for ${code}${offeringLabel} cannot be used: ${detail}. ${recovery}`;
           });
           setNotice({ type: 'error', text: messages.join(' ') });
         } else {
-          setNotice({ type: 'error', text: result.infeasibleExplanation ?? `No valid schedule was found. ${result.excludedOfferings?.length ?? 0} offerings were excluded by validation.` });
+          setNotice({ type: 'error', text: [result.infeasibleExplanation ?? `No valid schedule was found. ${result.excludedOfferings?.length ?? 0} offerings were excluded by validation.`, result.optimizationNote].filter(Boolean).join(' ') });
         }
       }
       else setNotice({ type: 'success', text: `${result.feasibleCount} valid timetable option${result.feasibleCount === 1 ? '' : 's'} generated. Choose an option to confirm its exact offerings.${result.lunchPreferenceNote ? ` ${result.lunchPreferenceNote}` : ''}` });
@@ -406,12 +411,12 @@ function App() {
           {page === 'dashboard' && <Dashboard state={state} selectedCount={selectedCourses.length} offeringCount={offeringCount} navigate={changePage} />}
           {page === 'import' && <ImportPage busy={busy} filename={fileName} jsonText={jsonText} setJsonText={setJsonText} onFile={handleFile} onImport={() => void handleImport(jsonText)} onReset={clearImportedData} state={state} />}
           {page === 'courses' && <CoursesPage courses={filteredCourses} selected={state.selectedCourses} selections={state.offeringSelections} expanded={expandedCourse} setExpanded={setExpandedCourse} toggleCourse={toggleCourse} changeOffering={changeOffering} busy={busy} search={search} setSearch={setSearch} filter={courseFilter} setFilter={setCourseFilter} />}
-          {page === 'builder' && <BuilderPage state={state} validationAttempt={validationAttempt} selectedCourses={selectedCourses} alternatives={alternatives} previewRank={previewRank} setPreviewRank={setPreviewRank} compareRanks={compareRanks} onToggleCompare={toggleCompare} onClearCompare={() => setCompareRanks([])} busy={busy} readyToValidate={readyToValidate} onPreference={changePreference} onGenerate={generateAlternatives} onChoose={chooseAlternative} onPreviewOffering={changePreviewOffering} onChangeOffering={changeOffering} onValidate={() => void validateSelection(state.offeringSelections)} onExportPdf={exportPdf} onSave={saveValidated} saveName={saveName} setSaveName={setSaveName} />}
-          {page === 'saved' && <SavedPage saved={saved} loading={!savedLoaded} onDelete={removeSaved} />}
+            {page === 'builder' && <BuilderPage state={state} officialSlots={officialSlots} validationAttempt={validationAttempt} selectedCourses={selectedCourses} alternatives={alternatives} previewRank={previewRank} setPreviewRank={setPreviewRank} compareRanks={compareRanks} onToggleCompare={toggleCompare} onClearCompare={() => setCompareRanks([])} busy={busy} readyToValidate={readyToValidate} onPreference={changePreference} onGenerate={generateAlternatives} onChoose={chooseAlternative} onPreviewOffering={changePreviewOffering} onChangeOffering={changeOffering} onValidate={() => void validateSelection(state.offeringSelections)} onExportPdf={exportPdf} onSave={saveValidated} saveName={saveName} setSaveName={setSaveName} />}
+            {page === 'saved' && <SavedPage saved={saved} officialSlots={officialSlots} loading={!savedLoaded} onDelete={removeSaved} />}
         </div>
       </main>
     </div>
-    {printRequest && <main className="print-root"><header className="print-heading"><div><b>FFCS OS · STUDENT PLANNER</b><h1>{printRequest.title}</h1></div><span>Validated timetable · {new Date().toLocaleDateString()}</span></header><TimetableView timetable={printRequest.timetable} /><p className="print-footnote">Times and slot codes follow the official timetable map. Confirm final registration details on VTOP.</p></main>}
+      {printRequest && <main className="print-root"><header className="print-heading"><div><b>FFCS OS · STUDENT PLANNER</b><h1>{printRequest.title}</h1></div><span>Validated timetable · {new Date().toLocaleDateString()}</span></header><TimetableView timetable={printRequest.timetable} officialSlots={officialSlots} /><p className="print-footnote">Times and slot codes follow the official timetable map. Confirm final registration details on VTOP.</p></main>}
     </>
   );
 }
@@ -466,8 +471,9 @@ function CoursesPage({ courses, selected, selections, expanded, setExpanded, tog
   </>;
 }
 
-function BuilderPage({ state, validationAttempt, selectedCourses, alternatives, previewRank, setPreviewRank, compareRanks, onToggleCompare, onClearCompare, busy, readyToValidate, onPreference, onGenerate, onChoose, onPreviewOffering, onChangeOffering, onValidate, onExportPdf, onSave, saveName, setSaveName }: {
+function BuilderPage({ state, officialSlots, validationAttempt, selectedCourses, alternatives, previewRank, setPreviewRank, compareRanks, onToggleCompare, onClearCompare, busy, readyToValidate, onPreference, onGenerate, onChoose, onPreviewOffering, onChangeOffering, onValidate, onExportPdf, onSave, saveName, setSaveName }: {
   state: PlannerState;
+  officialSlots: OfficialSlot[];
   validationAttempt: OptimizeResult | null;
   selectedCourses: Course[];
   alternatives: RankedTimetable[];
@@ -497,7 +503,7 @@ function BuilderPage({ state, validationAttempt, selectedCourses, alternatives, 
     <PageHeading
       eyebrow="STEP 2 OF 3 · BUILD YOUR WEEK"
       title="Find a timetable that fits"
-      description="Set your routine, generate schedule options, preview exact class times, then choose the sections you want."
+      description="Choose planning or registration mode, generate compact schedule options, and review exact class times."
       action={validated ? <span className="validation-badge"><CheckCircle2 size={15} />Choices checked</span> : <span className="tag tag-neutral">Not checked yet</span>}
     />
     <div className="builder-layout">
@@ -506,10 +512,10 @@ function BuilderPage({ state, validationAttempt, selectedCourses, alternatives, 
           <div className="panel-head"><div><p className="eyebrow">STEP 1 · YOUR ROUTINE</p><h2>What works for your week?</h2></div><Settings2 size={18} className="muted-icon" /></div>
           <div className="preferences-grid">
             <label>Planning mode<select value={state.preferences.mode} onChange={event => onPreference('mode', event.target.value as Preferences['mode'])}><option value="PLANNING">Explore options, including full or unknown seats</option><option value="LIVE_REGISTRATION">Only use offerings with confirmed seats</option></select></label>
-            <PreferenceChoice label="Class-time preference" value={state.preferences.timePreference} options={[{ value: 'balanced', label: 'No preference' }, { value: 'morning', label: 'Prefer earlier classes' }, { value: 'evening', label: 'Prefer later classes' }]} onChange={value => onPreference('timePreference', value)} />
-            <label>Student routine<select value={state.preferences.dayScholar ? 'day-scholar' : 'flexible'} onChange={event => onPreference('dayScholar', event.target.value === 'day-scholar')}><option value="flexible">Hostler</option><option value="day-scholar">Day scholar</option></select><small className="preference-help">Day scholar schedules prefer to finish by 6 PM, but later classes remain possible.</small></label>
-            <label>Preferred day off<select value={state.preferences.preferredFreeDay ?? ''} onChange={event => onPreference('preferredFreeDay', event.target.value || null)}><option value="">No preference</option>{['MON', 'TUE', 'WED', 'THU', 'FRI'].map(day => <option key={day} value={day}>{({ MON: 'Monday', TUE: 'Tuesday', WED: 'Wednesday', THU: 'Thursday', FRI: 'Friday' } as Record<string, string>)[day]}</option>)}</select></label>
-            <label>Maximum gap between classes<select value={state.preferences.maxGap} onChange={event => onPreference('maxGap', Number(event.target.value))}><option value={0}>0 free periods</option><option value={1}>1 free period</option><option value={2}>2 free periods</option><option value={3}>3 free periods</option><option value={4}>4 free periods</option></select></label>
+            <label>Class-time preference<select value={state.preferences.timePreference} onChange={event => onPreference('timePreference', event.target.value as Preferences['timePreference'])}><option value="balanced">Balanced · continuity first</option><option value="morning">Morning · finish earlier</option><option value="evening">Evening · start later</option></select></label>
+            <label>Preferred day off<select value={state.preferences.preferredFreeDay ?? ''} onChange={event => onPreference('preferredFreeDay', event.target.value || null)}><option value="">No preference</option>{['MON','TUE','WED','THU','FRI'].map(day => <option key={day} value={day}>{DAY_NAMES[day]}</option>)}</select></label>
+            <label>Maximum gap between classes<select value={state.preferences.maxGap} onChange={event => onPreference('maxGap', Number(event.target.value))}>{[0,1,2,3,4].map(value => <option key={value} value={value}>{value} {value === 1 ? 'period' : 'periods'}</option>)}</select><small>A soft preference. If zero gaps are not possible, valid schedules are still shown.</small></label>
+            <p className="preference-help">Every schedule first minimizes internal gaps in the morning and afternoon sessions. Lunch is not counted as a gap. The selected time preference is optimized next.</p>
             <div className="preference-lunch-setting"><button type="button" className={`lunch-toggle ${state.preferences.mandatoryLunch ? 'enabled' : ''}`} aria-pressed={state.preferences.mandatoryLunch} onClick={() => onPreference('mandatoryLunch', !state.preferences.mandatoryLunch)}><span className="lunch-switch" aria-hidden="true"><span /></span><span className="lunch-toggle-copy"><b>Keep the lunch period free</b><small>Optional soft preference</small></span><span className="lunch-toggle-state">{state.preferences.mandatoryLunch ? 'On' : 'Off'}</span></button>{state.preferences.mandatoryLunch && <small className="preference-help">Favors keeping 1:15–2:45 PM free, especially after an 11:40 AM class. It never blocks a valid schedule.</small>}</div>
           </div>
           <div className="builder-actions"><span>{selectedCourses.length} required course{selectedCourses.length === 1 ? '' : 's'} · {selectedCourses.reduce((sum, course) => sum + course.credits, 0)} credits</span><button className="btn btn-primary" onClick={onGenerate} disabled={busy || selectedCourses.length === 0}>{busy ? <LoaderCircle size={16} className="spin" /> : <Sparkles size={16} />}{alternatives.length ? 'Refresh schedule options' : 'Show schedule options'}</button></div>
@@ -520,18 +526,18 @@ function BuilderPage({ state, validationAttempt, selectedCourses, alternatives, 
 
         {alternatives.length > 0 && <section className="alternatives-section">
           <div className="section-title"><div><p className="eyebrow">STEP 2 · COMPARE</p><h2>{alternatives.length} schedule option{alternatives.length === 1 ? '' : 's'}</h2></div><span className="muted-small">Preview an option, or select two to compare.</span></div>
-          <div className="timetable-option-list">{alternatives.map(timetable => <TimetableOptionCard key={timetable.rank} timetable={timetable} previewing={preview?.rank === timetable.rank} selected={validated && timetable.courses.every(course => state.offeringSelections[course.courseCode] === course.offeringId)} comparing={compareRanks.includes(timetable.rank)} canCompare={alternatives.length > 1} onPreview={() => setPreviewRank(timetable.rank)} onToggleCompare={() => onToggleCompare(timetable.rank)} />)}</div>
-          {state.validation?.optimizationOptimal === false && <p className="preference-help" role="status">The search reached its time limit. These are the best options found so far; a global best is not proven.</p>}
+          <div className="timetable-option-list">{alternatives.map(timetable => <TimetableOptionCard key={timetable.rank} timetable={timetable} officialSlots={officialSlots} previewing={preview?.rank === timetable.rank} selected={validated && timetable.courses.every(course => state.offeringSelections[course.courseCode] === course.offeringId)} comparing={compareRanks.includes(timetable.rank)} canCompare={alternatives.length > 1} onPreview={() => setPreviewRank(timetable.rank)} onToggleCompare={() => onToggleCompare(timetable.rank)} />)}</div>
+          {state.validation?.optimizationNote && <p className="preference-help" role="status">{state.validation.optimizationNote}</p>}
           {state.validation?.policyFallbackNote && <p className="preference-help" role="status">{state.validation.policyFallbackNote}</p>}
           {compareRanks.length === 1 && <div className="compare-status" role="status"><span><CheckCircle2 size={15} />Option {compareRanks[0]} selected. Choose one more option to compare.</span><button type="button" onClick={onClearCompare}>Clear selection</button></div>}
-          {compareRanks.length === 2 && <><div className="compare-status" role="status"><span><CheckCircle2 size={15} />Comparing options {compareRanks[0]} and {compareRanks[1]}.</span><button type="button" onClick={onClearCompare}>Clear comparison</button></div><CompareOptions options={alternatives.filter(timetable => compareRanks.includes(timetable.rank))} /></>}
+          {compareRanks.length === 2 && <><div className="compare-status" role="status"><span><CheckCircle2 size={15} />Comparing options {compareRanks[0]} and {compareRanks[1]}.</span><button type="button" onClick={onClearCompare}>Clear comparison</button></div><CompareOptions options={alternatives.filter(timetable => compareRanks.includes(timetable.rank))} officialSlots={officialSlots} /></>}
           {preview && !previewMatchesValidation && <div className="panel schedule-preview-panel">
             <div className="preview-heading"><div><p className="eyebrow">OPTION {preview.rank} · LIVE PREVIEW</p><h2>Weekly class times</h2><p>Choose a teacher in the timetable where the same course and time has another section.</p></div><button className="btn btn-primary" onClick={() => onChoose(preview)} disabled={busy}><CheckCircle2 size={15} />Use this timetable</button></div>
-            <TimetableView timetable={preview} sourceCourses={state.courses} busy={busy} onOfferingChange={(courseCode, offeringId) => onPreviewOffering(preview, courseCode, offeringId)} />
+            <TimetableView timetable={preview} officialSlots={officialSlots} sourceCourses={state.courses} busy={busy} onOfferingChange={(courseCode, offeringId) => onPreviewOffering(preview, courseCode, offeringId)} />
           </div>}
         </section>}
 
-        {validated && <section className="panel validated-panel"><div className="panel-head"><div><p className="eyebrow">STEP 3 · CHECKED</p><h2>Your chosen timetable</h2></div><span className="validation-badge"><CheckCircle2 size={15} />No slot clashes</span></div><TimetableView timetable={state.validatedTimetable!} sourceCourses={state.courses} busy={busy} onOfferingChange={(courseCode, offeringId) => onChangeOffering(courseCode, offeringId)} /><div className="save-row"><label>Schedule name<input value={saveName} onChange={event => setSaveName(event.target.value)} /></label><div><button className="btn btn-secondary" onClick={onExportPdf} disabled={busy}><Printer size={16} />Export as PDF</button><button className="btn btn-primary" onClick={onSave} disabled={busy}><CheckCircle2 size={16} />Save timetable</button></div></div><small className="pdf-help">Choose “Save as PDF” in the print dialog.</small></section>}
+        {validated && <section className="panel validated-panel"><div className="panel-head"><div><p className="eyebrow">STEP 3 · CHECKED</p><h2>Your chosen timetable</h2></div><span className="validation-badge"><CheckCircle2 size={15} />No slot clashes</span></div><TimetableView timetable={state.validatedTimetable!} officialSlots={officialSlots} sourceCourses={state.courses} busy={busy} onOfferingChange={(courseCode, offeringId) => onChangeOffering(courseCode, offeringId)} /><div className="save-row"><label>Schedule name<input value={saveName} onChange={event => setSaveName(event.target.value)} /></label><div><button className="btn btn-secondary" onClick={onExportPdf} disabled={busy}><Printer size={16} />Export as PDF</button><button className="btn btn-primary" onClick={onSave} disabled={busy}><CheckCircle2 size={16} />Save timetable</button></div></div><small className="pdf-help">Choose “Save as PDF” in the print dialog.</small></section>}
       </section>
       <aside className="builder-aside">
         <div className="panel selection-panel"><div className="panel-head"><div><p className="eyebrow">COURSES IN THIS PLAN</p><h2>Required courses</h2></div><span className="count-badge">{selectedCourses.length}</span></div>{!selectedCourses.length ? <EmptyPanel icon={<BookOpen size={22} />} title="No courses selected" detail="Open Course workspace and select the courses you need." compact /> : <div className="selection-status-list">{selectedCourses.map(course => { const offering = course.options.find(option => option.offeringId === state.offeringSelections[course.courseCode]); return <div key={course.courseCode} className="selection-status-item"><div><b>{course.courseCode}</b><small>{offering?.facultyName || (state.offeringSelections[course.courseCode] ? 'Offering selected' : 'Choose a section in the preview')}</small></div>{offering ? <CheckCircle2 size={17} className="success-icon" /> : <span className="pending-dot" />}</div>; })}</div>}{readyToValidate && !validated && <button className="btn btn-secondary full-btn" disabled={busy} onClick={onValidate}><CheckCircle2 size={15} />Check my current choices</button>}{validated && <small className="safe-note">Teacher changes are checked before the schedule updates.</small>}</div>
@@ -541,17 +547,8 @@ function BuilderPage({ state, validationAttempt, selectedCourses, alternatives, 
   </>;
 }
 
-function PreferenceChoice<T extends string>({ label, value, options, onChange }: { label: string; value: T; options: { value: T; label: string }[]; onChange: (value: T) => void }) {
-  return <div className="preference-choice-field">
-    <span className="preference-choice-label">{label}</span>
-    <div className="preference-choice-group" role="group" aria-label={label}>
-      {options.map(option => <button key={option.value} type="button" className={value === option.value ? 'selected' : ''} aria-pressed={value === option.value} onClick={() => onChange(option.value)}>{option.label}</button>)}
-    </div>
-  </div>;
-}
-
-function TimetableOptionCard({ timetable, previewing, selected, comparing, canCompare, onPreview, onToggleCompare }: { timetable: RankedTimetable; previewing: boolean; selected: boolean; comparing: boolean; canCompare: boolean; onPreview: () => void; onToggleCompare: () => void }) {
-  const summary = summarizeSchedule(timetable);
+function TimetableOptionCard({ timetable, officialSlots, previewing, selected, comparing, canCompare, onPreview, onToggleCompare }: { timetable: RankedTimetable; officialSlots: OfficialSlot[]; previewing: boolean; selected: boolean; comparing: boolean; canCompare: boolean; onPreview: () => void; onToggleCompare: () => void }) {
+  const summary = summarizeSchedule(timetable, officialSlots);
   return <article className={`timetable-option ${previewing ? 'timetable-option-active' : ''}`}>
     <button className="timetable-option-main" aria-pressed={previewing} onClick={onPreview}>
       <span className="option-title">Option {timetable.rank}{selected ? ' · Checked' : ''}</span>
@@ -562,13 +559,12 @@ function TimetableOptionCard({ timetable, previewing, selected, comparing, canCo
   </article>;
 }
 
-function CompareOptions({ options }: { options: RankedTimetable[] }) {
+function CompareOptions({ options, officialSlots }: { options: RankedTimetable[]; officialSlots: OfficialSlot[] }) {
   const codes = [...new Set(options.flatMap(option => option.courses.map(course => course.courseCode)))];
-  return <div className="panel compare-panel"><div className="panel-head"><div><p className="eyebrow">SIDE-BY-SIDE</p><h2>Compare your two options</h2></div></div><div className="compare-grid"><div className="compare-labels"><b>Time range</b><b>Free gaps · campus days</b>{codes.map(code => <b key={code}>{code}</b>)}</div>{options.map(option => { const summary = summarizeSchedule(option); return <div className="compare-option" key={option.rank}><b>Option {option.rank} · {option.score.overall}</b><span>{summary.timeRange}</span><span>{summary.gapCount} gaps · {summary.campusDays} days</span>{codes.map(code => { const course = option.courses.find(item => item.courseCode === code); return <span key={code}>{course ? `${course.facultyName || 'Faculty unknown'} · ${course.slot}` : 'No course in this option'}</span>; })}</div>; })}</div></div>;
+  return <div className="panel compare-panel"><div className="panel-head"><div><p className="eyebrow">SIDE-BY-SIDE</p><h2>Compare your two options</h2></div></div><div className="compare-grid"><div className="compare-labels"><b>Time range</b><b>Free gaps · campus days</b>{codes.map(code => <b key={code}>{code}</b>)}</div>{options.map(option => { const summary = summarizeSchedule(option, officialSlots); return <div className="compare-option" key={option.rank}><b>Option {option.rank} · {option.score.overall}</b><span>{summary.timeRange}</span><span>{summary.gapCount} gaps · {summary.campusDays} days</span>{codes.map(code => { const course = option.courses.find(item => item.courseCode === code); return <span key={code}>{course ? `${course.facultyName || 'Faculty unknown'} · ${course.slot}` : 'No course in this option'}</span>; })}</div>; })}</div></div>;
 }
 
-function summarizeSchedule(timetable: Pick<RankedTimetable, 'grid'>) {
-  const official = slots as OfficialSlot[];
+function summarizeSchedule(timetable: Pick<RankedTimetable, 'grid'>, official: OfficialSlot[]) {
   const meetings = timetable.grid.flatMap(cell => {
     const period = official.find(slot => slot.slotCode === cell.slotCode && DAY_NAMES[slot.day] === cell.day);
     return period ? [{ day: cell.day, slotCode: cell.slotCode, timeStart: period.timeStart, timeEnd: period.timeEnd }] : [];
@@ -582,7 +578,12 @@ function summarizeSchedule(timetable: Pick<RankedTimetable, 'grid'>) {
   const gapCount = [...occupiedByDay].reduce((total, [day, occupied]) => {
     const periods = official.filter(slot => DAY_NAMES[slot.day] === day);
     const indices = periods.map((slot, index) => occupied.has(slot.slotCode) ? index : -1).filter(index => index >= 0);
-    return total + (indices.length ? indices[indices.length - 1] - indices[0] + 1 - occupied.size : 0);
+    if (!indices.length) return total;
+    const gapsInSession = (start: number, end: number) => {
+      const session = indices.filter(index => index >= start && index <= end);
+      return session.length ? session[session.length - 1] - session[0] + 1 - session.length : 0;
+    };
+    return total + gapsInSession(0, 2) + gapsInSession(3, 6);
   }, 0);
   const starts = meetings.map(meeting => meeting.timeStart).sort();
   const ends = meetings.map(meeting => meeting.timeEnd).sort();
@@ -593,9 +594,9 @@ function summarizeSchedule(timetable: Pick<RankedTimetable, 'grid'>) {
   };
 }
 
-function TimetableView({ timetable, sourceCourses = [], busy = false, onOfferingChange }: { timetable: Pick<RankedTimetable, 'grid' | 'courses'>; sourceCourses?: Course[]; busy?: boolean; onOfferingChange?: (courseCode: string, offeringId: string) => void }) {
+function TimetableView({ timetable, officialSlots, sourceCourses = [], busy = false, onOfferingChange }: { timetable: Pick<RankedTimetable, 'grid' | 'courses'>; officialSlots: OfficialSlot[]; sourceCourses?: Course[]; busy?: boolean; onOfferingChange?: (courseCode: string, offeringId: string) => void }) {
   const [editingCourseCode, setEditingCourseCode] = useState<string | null>(null);
-  const official = slots as OfficialSlot[];
+  const official = officialSlots;
   const periods = [...new Map(official.map(slot => [slot.timeStart, slot])).values()].sort((a, b) => a.timeStart.localeCompare(b.timeStart));
   const cellsByDayAndPeriod = new Map<string, typeof timetable.grid>();
   for (const cell of timetable.grid) {
@@ -604,7 +605,7 @@ function TimetableView({ timetable, sourceCourses = [], busy = false, onOffering
     const key = `${cell.day}|${mappedSlot.timeStart}`;
     cellsByDayAndPeriod.set(key, [...(cellsByDayAndPeriod.get(key) ?? []), cell]);
   }
-  const summary = summarizeSchedule(timetable);
+  const summary = summarizeSchedule(timetable, official);
   const canonicalSlots = (value: string[] | undefined, fallback: string) => (value?.length ? value : fallback.split(/[+,/]/).filter(Boolean)).slice().sort().join('|');
 
   return <>
@@ -650,8 +651,8 @@ function OfferingPicker({ courseCode, options, selectedId, busy, onClose, onChoo
   </div>;
 }
 
-function SavedPage({ saved, loading, onDelete }: { saved: SavedTimetableSummary[]; loading: boolean; onDelete: (id: number) => void }) {
-  return <><PageHeading eyebrow="YOUR LIBRARY" title="My timetables" description="Timetables saved after backend validation. Open a saved schedule to review its courses and times." />{loading ? <div className="loading-state"><LoaderCircle size={20} className="spin" />Loading saved timetables…</div> : saved.length ? <div className="saved-list">{saved.map(item => <article className="panel saved-card" key={item.id}><div className="saved-title"><span className="saved-icon"><CalendarDays size={18} /></span><div><b>{item.name}</b><small>{item.courses.length} courses · Saved {new Date(item.savedAt).toLocaleDateString()}</small></div></div><span className="score score-compact">{item.score?.overall ?? '—'}<small>score</small></span><div className="saved-courses">{item.courses.map(course => <span key={course.courseCode}>{course.courseCode} · {course.facultyName || 'Faculty unknown'} · {course.slot}</span>)}</div><div className="saved-timetable"><TimetableView timetable={item} /><button className="btn btn-outline" onClick={() => onDelete(item.id)} aria-label={`Delete ${item.name}`}><Trash2 size={16} />Delete timetable</button></div></article>)}</div> : <EmptyPanel icon={<CalendarDays size={25} />} title="No saved timetables yet" detail="Validate a complete offering selection in the timetable builder, then save it here." />}</>;
+function SavedPage({ saved, officialSlots, loading, onDelete }: { saved: SavedTimetableSummary[]; officialSlots: OfficialSlot[]; loading: boolean; onDelete: (id: number) => void }) {
+  return <><PageHeading eyebrow="YOUR LIBRARY" title="My timetables" description="Timetables saved after backend validation. Open a saved schedule to review its courses and times." />{loading ? <div className="loading-state"><LoaderCircle size={20} className="spin" />Loading saved timetables…</div> : saved.length ? <div className="saved-list">{saved.map(item => <article className="panel saved-card" key={item.id}><div className="saved-title"><span className="saved-icon"><CalendarDays size={18} /></span><div><b>{item.name}</b><small>{item.courses.length} courses · Saved {new Date(item.savedAt).toLocaleDateString()}</small></div></div><span className="score score-compact">{item.score?.overall ?? '—'}<small>score</small></span><div className="saved-courses">{item.courses.map(course => <span key={course.courseCode}>{course.courseCode} · {course.facultyName || 'Faculty unknown'} · {course.slot}</span>)}</div><div className="saved-timetable"><TimetableView timetable={item} officialSlots={officialSlots} /><button className="btn btn-outline" onClick={() => onDelete(item.id)} aria-label={`Delete ${item.name}`}><Trash2 size={16} />Delete timetable</button></div></article>)}</div> : <EmptyPanel icon={<CalendarDays size={25} />} title="No saved timetables yet" detail="Validate a complete offering selection in the timetable builder, then save it here." />}</>;
 }
 
 function EmptyPanel({ icon, title, detail, compact = false }: { icon: React.ReactNode; title: string; detail: string; compact?: boolean }) {

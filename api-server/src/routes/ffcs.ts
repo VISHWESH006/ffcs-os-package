@@ -49,15 +49,16 @@ interface Store {
 const DEFAULT_PREFERENCES = {
   mode: "LIVE_REGISTRATION",
   timePreference: "balanced",
-  maxGap: 4,
-  maxClassesPerDay: 5,
+  maxGap: 2,
+  maxClassesPerDay: 6,
+  preferredFreeDay: null,
+  walkingPriority: true,
+  avoidEarlyMorning: false,
+  avoidSaturday: false,
   teacherPriority: true,
   prioritizeDifficulty: false,
   prioritizeAttendance: false,
-  preferredFreeDay: null,
-  avoidSaturday: false,
-  avoidEarlyMorning: false,
-  walkingPriority: false,
+  mandatoryLunch: true,
 };
 
 class StoreUnavailableError extends Error {
@@ -81,6 +82,12 @@ function emptyStore(): Store {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function withoutDayScholar(value: Record<string, unknown>): Record<string, unknown> {
+  const preferences = { ...value };
+  delete preferences["dayScholar"];
+  return preferences;
 }
 
 function isStore(value: unknown): value is Store {
@@ -312,7 +319,8 @@ router.post("/optimize", async (req: Request, res: Response) => {
     const limitError = subjectArrayLimit(body.subjects);
     if (limitError) return res.status(Array.isArray(body.subjects) ? 413 : 400).json({ error: limitError });
 
-    const inp = { subjects: body.subjects, preferences: body.preferences, topN: body.topN ?? 20 };
+    const effectivePreferences = withoutDayScholar(preferences);
+    const inp = { subjects: body.subjects, preferences: effectivePreferences, topN: body.topN ?? 20 };
     const result = await spawnPython("backend.cli.optimize_cli", inp);
     if (!result || typeof result !== "object" || !Array.isArray((result as { timetables?: unknown }).timetables)) {
       throw new PythonProcessError("Optimizer returned malformed output");
@@ -325,7 +333,7 @@ router.post("/optimize", async (req: Request, res: Response) => {
       id: store.nextHistoryId++,
       ownerUid: uid,
       subjects: body.subjects,
-      preferences: body.preferences,
+      preferences: effectivePreferences,
       resultCount: (result as { timetables?: unknown[] }).timetables?.length ?? 0,
       durationMs: (result as { durationMs?: number }).durationMs ?? 0,
       createdAt: new Date().toISOString(),
@@ -346,7 +354,7 @@ router.post("/optimize", async (req: Request, res: Response) => {
 
 router.get("/preferences", (req: Request, res: Response) => {
   const store = readStore();
-  res.json({ id: 1, ...store.userPreferences?.[currentUid(req)] ?? DEFAULT_PREFERENCES });
+  res.json({ id: 1, ...withoutDayScholar({ ...DEFAULT_PREFERENCES, ...store.userPreferences?.[currentUid(req)] }) });
 });
 
 // ─── PUT /preferences ─────────────────────────────────────────────────────────
@@ -355,7 +363,7 @@ router.put("/preferences", (req: Request, res: Response) => {
   const store = readStore();
   const uid = currentUid(req);
   store.userPreferences ??= {};
-  store.userPreferences[uid] = { ...DEFAULT_PREFERENCES, ...(req.body as Record<string, unknown>) };
+  store.userPreferences[uid] = withoutDayScholar({ ...DEFAULT_PREFERENCES, ...(req.body as Record<string, unknown>) });
   writeStore(store);
   res.json({ id: 1, ...store.userPreferences[uid] });
 });
@@ -419,7 +427,7 @@ router.post("/timetables", async (req: Request, res: Response) => {
       return res.status(422).json({ error: "An offering ID cannot be selected for multiple courses" });
     }
 
-    const preferences = { ...(body.preferences as Record<string, unknown>), selectedOfferings: selected };
+    const preferences = { ...withoutDayScholar(body.preferences as Record<string, unknown>), selectedOfferings: selected };
     const validation = await spawnPython("backend.cli.optimize_cli", { subjects: requestedSubjects, preferences, topN: 1 });
     if (!validation || typeof validation !== "object" || !Array.isArray((validation as { timetables?: unknown }).timetables)) {
       throw new PythonProcessError("Optimizer returned malformed output");

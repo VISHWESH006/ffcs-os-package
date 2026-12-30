@@ -88,13 +88,9 @@ Runs the CP-SAT optimizer and returns top-N ranked timetables.
 {
   "subjects": [ /* array of Subject objects from /parse */ ],
   "preferences": {
-    "timePreference": "morning",
-    "maxGap": 2,
     "mode": "PLANNING",
-    "preferredFreeDay": "Wednesday",
-    "dayScholar": true,
     "mandatoryLunch": true,
-    "walkingPriority": true
+    "selectedOfferings": { "CSE1001": "offering-id" }
   },
   "topN": 20
 }
@@ -150,40 +146,36 @@ Runs the CP-SAT optimizer and returns top-N ranked timetables.
 ```
 
 **Notes:**
-- Runs the Google OR-Tools CP-SAT solver with an 8-second time limit
-- Enumerates complete feasible assignments for up to eight seconds and retains up to `topN`
-- Returns immediately if no feasible solution exists (hard constraint violation)
+- Runs deterministic CP-SAT sequential optimization within a 20-second search budget
+- Fixes each proven objective optimum before optimizing the next; topN applies to distinct schedules in the proven weekly-continuity and selected time-preference tier, ranked by the remaining objective hierarchy
+- Reports optimizationOptimal, enumerationComplete, and optimizationNote when proof or alternative enumeration is incomplete
+- feasibleCount is the number of assignments visited in the proven continuity and selected time-preference tier, not all feasible schedules
 
 ---
 
 ## Preferences
 
 ### `GET /preferences`
-Returns the stored preferences object.
+Returns the stored preferences object. If a user has no saved value for a field, the defaults in the table below are returned; existing per-user values continue to override those defaults.
 
 ### `PUT /preferences`
 Saves preferences. Body: same `PreferencesInput` schema as the `preferences` field in `/optimize`.
 
-**Preference fields**
-
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
-| `timePreference` | `"morning"` \| `"evening"` \| `"balanced"` | `"balanced"` | Selected ranking policy. Morning prefers pre-lunch classes and earlier daily finishes; Evening excludes 08:30 and prefers after-lunch meetings, then 11:40 over 10:05 fallbacks. Both allow other otherwise-valid times as documented in [OPTIMIZATION_FLOW.md](OPTIMIZATION_FLOW.md). |
-| `maxGap` | number | `2` | Soft compactness preference in official-period gaps. `0` penalizes gaps but does not reject them. |
-| `maxClassesPerDay` | number | `6` | Accepted for compatibility but not currently enforced; semantics differ for combined offerings. |
-| `teacherPriority` | boolean | deprecated | Accepted for compatibility; ignored by optimizer |
-| `prioritizeDifficulty` | boolean | deprecated | Accepted for compatibility; ignored by optimizer |
-| `prioritizeAttendance` | boolean | deprecated | Accepted for compatibility; ignored by optimizer |
-| `preferredFreeDay` | string \| null | `null` | Soft preference for a day without classes (e.g. `"Wednesday"`). It does not reject schedules using that day. |
-| `dayScholar` | boolean | `false` | Softly prefer daily finishes by 18:00 and earlier finishes; later classes remain eligible. Independent of lunch. |
-| `mandatoryLunch` | boolean | `false` | Despite the legacy field name, this enables a soft lunch-period score preference; it never rejects a schedule. |
-| `walkingPriority` | boolean | `true` | Include the soft travel score when verified building transitions are available. Unknown transitions remain unknown. |
-| `avoidSaturday`, `avoidEarlyMorning` | boolean | n/a | Accepted for backward compatibility and ignored by the current optimizer. |
+| mode | PLANNING or LIVE_REGISTRATION | LIVE_REGISTRATION | Planning retains full or unknown-seat offers; Live requires known positive seats. |
+| timePreference | morning, evening, balanced | balanced | Applied after weekly continuity. Morning lexicographically minimizes occupied afternoon periods, then daily finish periods. Evening excludes any offering containing an 08:30 AM meeting, then prefers later first classes. Balanced adds no early/late objective. |
+| selectedOfferings | object or null | null | Optional partial course-code to exact-offering-ID map. Locked offers cannot be substituted. |
+| preferredFreeDay | weekday or null | null | Soft preference; only applied when a weekday is selected. |
+| dayScholar | boolean | null | Legacy compatibility input only. It is ignored by optimization and stripped when preferences are saved or returned by `GET /preferences`; the score's legacy `dayScholarPenalty` field remains zero for response compatibility. |
+| maxGap | non-negative integer or null | 2 | Soft preference for keeping internal session gaps within this size. |
+| walkingPriority | boolean or null | true | Softly minimizes known mapped walking time. Unknown routes remain unknown. |
+| mandatoryLunch | boolean or null | true | Legacy field name for the soft lunch preference; never a hard prohibition. |
+| maxClassesPerDay | number or null | 6 | Retained for compatibility; not enforced by the current optimizer. |
+| avoidEarlyMorning, avoidSaturday | boolean or null | false/null | Accepted for compatibility; not separate objectives in the current optimizer. |
+| teacherPriority, prioritizeDifficulty, prioritizeAttendance | deprecated | n/a | Accepted for compatibility; ignored by the optimizer. |
 
-All actual hard constraints, selected-mode policy tiers, and soft-score weights are described in [OPTIMIZATION_FLOW.md](OPTIMIZATION_FLOW.md). Preferences affect ranking only unless specifically identified as a hard scheduling rule; soft preferences cannot make an otherwise-valid schedule infeasible.
-
----
-
+The solver minimizes internal weekly gaps first, separating periods 1–3 from 4–7 so lunch does not count as a gap. Morning mode then minimizes occupied afternoon periods and daily finish periods; Evening mode excludes offerings with any 08:30 AM component, then prefers later starts. Enabled additional preferences follow lexicographically. `/slots` serves the frontend timetable from `backend/data/slots.csv`. `optimizationOptimal`, `enumerationComplete`, and `optimizationNote` expose proof and timeout status. `feasibleCount` is the number of complete assignments visited by enumeration, not the total possible schedule count. See [OPTIMIZATION_FLOW.md](OPTIMIZATION_FLOW.md) for exact order and semantics.
 ## Timetables (Saved)
 
 ### `GET /timetables`
@@ -228,8 +220,7 @@ Returns past optimization runs (most recent first, up to 50 entries, without the
 Fuzzy-searches the bundled `faculty_ratings.csv`. Returns matching faculty with rating, difficulty, attendance, internalMarks, and building info.
 
 ### `GET /slots`
-Returns the full FFCS slot schedule (all A1–TG2 theory slots and L1–L48 lab slots).
-
+Returns the 42 official slot definitions loaded from `backend/data/slots.csv`. The frontend timetable view uses this response so the slot mapping has one source.
 ### `GET /buildings`
 Returns campus buildings with walking penalty scores.
 

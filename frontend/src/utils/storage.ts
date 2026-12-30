@@ -41,10 +41,12 @@ export function readStoredState<T>(fallback: T, uid = 'anonymous'): StoredStateR
         ...(restoredPreferences && typeof restoredPreferences === 'object' ? restoredPreferences as object : {}),
       };
       const preferences = merged.preferences as Record<string, unknown>;
-      // Clear retired controls; Day Scholar and lunch preferences are independent.
-      preferences.avoidEarlyMorning = false;
+      if (!['morning', 'evening', 'balanced'].includes(String(preferences.timePreference))) preferences.timePreference = 'balanced';
+      if (!Number.isInteger(preferences.maxGap) || Number(preferences.maxGap) < 0) preferences.maxGap = 2;
+      delete preferences.dayScholar;
+      if (typeof preferences.walkingPriority !== 'boolean') preferences.walkingPriority = true;
+      if (typeof preferences.preferredFreeDay !== 'string') preferences.preferredFreeDay = null;
       if (typeof preferences.mandatoryLunch !== 'boolean') preferences.mandatoryLunch = true;
-      delete preferences.allowLunchFallback;
       if (!localStorage.getItem(migrationKey(uid))) {
         if (preferences.mode === 'PLANNING') preferences.mode = 'LIVE_REGISTRATION';
         localStorage.setItem(migrationKey(uid), 'done');
@@ -74,6 +76,7 @@ export function clearStoredState(uid: string): void {
 
 export const EMPTY_STATE: PlannerState = {
   courses: [], selectedCourses: [], offeringSelections: {},
-  preferences: { mode: 'LIVE_REGISTRATION', timePreference: 'balanced', maxGap: 2, maxClassesPerDay: 6, preferredFreeDay: null, avoidEarlyMorning: false, walkingPriority: true, mandatoryLunch: true, dayScholar: false },
+  preferences: { mode: 'LIVE_REGISTRATION', timePreference: 'balanced', maxGap: 2, maxClassesPerDay: 6,
+    preferredFreeDay: null, walkingPriority: true, mandatoryLunch: true },
   latestAlternatives: [], validatedTimetable: null, validation: null, importWarnings: [], importRawData: '', importMeta: null,
 };

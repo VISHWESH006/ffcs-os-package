@@ -63,12 +63,24 @@ test('actual Node API → Python CLI → DataStore → parser and optimizer', as
   const base = `http://127.0.0.1:${port}/api`;
   try {
     await waitForApiHealth(child, `${base}/healthz`, () => logs);
+    const defaultPreferences = await (await fetch(`${base}/preferences`)).json();
+    assert.deepEqual(
+      [defaultPreferences.maxGap, defaultPreferences.maxClassesPerDay,
+        defaultPreferences.walkingPriority, defaultPreferences.mandatoryLunch],
+      [2, 6, true, true],
+      'API preference defaults match the planner and backend model',
+    );
     try {
       execFileSync(python, ['-c', 'import pydantic, ortools'], { stdio: 'ignore' });
     } catch {
       t.skip('Node API health passed; Python Pydantic and OR-Tools dependencies are unavailable for subprocess completion');
       return;
     }
+    const slotsResponse = await fetch(`${base}/slots`);
+    assert.equal(slotsResponse.status, 200, logs);
+    const officialSlots = (await slotsResponse.json()).slots;
+    assert.equal(officialSlots.length, 42);
+    assert.deepEqual([officialSlots[0].slotCode, officialSlots.at(-1).slotCode], ['A11', 'E23']);
     const extensionSession = FFCSCore.createNewSession();
     FFCSCore.mergePageImport(extensionSession, {
       rawUrl: 'https://vtop.vitbhopal.ac.in/vtop/register;jsessionid=fixture-secret?token=not-retained',
@@ -158,21 +170,49 @@ test('actual Node API → Python CLI → DataStore → parser and optimizer', as
     assert.equal(invalidPreference.status, 400);
     assert.match((await invalidPreference.json()).error, /timePreference/);
 
-    const independentDayScholarLunchResponse = await fetch(`${base}/optimize`, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ subjects: parsed.subjects, preferences: { mode: 'PLANNING', dayScholar: true, mandatoryLunch: true }, topN: 2 }) });
-    assert.equal(independentDayScholarLunchResponse.status, 200, logs);
-    const independentDayScholarLunch = await independentDayScholarLunchResponse.json();
-    assert.ok(independentDayScholarLunch.timetables.length > 0);
+    const legacyDayScholarResponse = await fetch(`${base}/optimize`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ subjects: parsed.subjects, preferences: { mode: 'PLANNING', dayScholar: true }, topN: 2 }) });
+    assert.equal(legacyDayScholarResponse.status, 200, logs);
+    const legacyDayScholar = await legacyDayScholarResponse.json();
+    assert.deepEqual(legacyDayScholar.timetables.map(tt => tt.courses.map(course => course.offeringId)),
+      optimized.timetables.slice(0, 2).map(tt => tt.courses.map(course => course.offeringId)));
+    assert.ok(legacyDayScholar.timetables.every(tt => tt.score.dayScholarPenalty === 0));
 
-    const dayScholarApiResponse = await fetch(`${base}/optimize`, { method: 'POST', headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ subjects: [{ courseCode: 'CSE9001', courseName: 'Day Scholar regression', credits: 3, options: [
+    const savedLegacyPreferences = await fetch(`${base}/preferences`, { method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ mode: 'PLANNING', dayScholar: true }) });
+    assert.equal(savedLegacyPreferences.status, 200, logs);
+    assert.equal(Object.hasOwn(await savedLegacyPreferences.json(), 'dayScholar'), false);
+    const loadedPreferences = await fetch(`${base}/preferences`);
+    assert.equal(loadedPreferences.status, 200, logs);
+    assert.equal(Object.hasOwn(await loadedPreferences.json(), 'dayScholar'), false);
+
+    const latePreferenceApiResponse = await fetch(`${base}/optimize`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ subjects: [{ courseCode: 'CSE9001', courseName: 'Evening preference regression', credits: 3, options: [
         { offeringId: 'before-six', facultyName: 'Faculty Early', slot: 'B21', slots: ['B21'], slotVerificationStatus: 'CONFIRMED_THEORY', seatState: 'OPEN', seatsAvailable: 5, componentType: 'Theory' },
         { offeringId: 'after-six', facultyName: 'Faculty Late', slot: 'C21', slots: ['C21'], slotVerificationStatus: 'CONFIRMED_THEORY', seatState: 'OPEN', seatsAvailable: 5, componentType: 'Theory' },
-      ] }], preferences: { mode: 'PLANNING', dayScholar: true }, topN: 5 }) });
-    assert.equal(dayScholarApiResponse.status, 200, logs);
-    const dayScholarApiResult = await dayScholarApiResponse.json();
-    assert.deepEqual(dayScholarApiResult.timetables.map(tt => tt.courses[0].offeringId), ['before-six', 'after-six']);
-    assert.equal(dayScholarApiResult.timetables[1].courses[0].slot, 'C21', 'after-6 PM schedules remain feasible and returnable');
+      ] }], preferences: { mode: 'PLANNING', timePreference: 'evening' }, topN: 5 }) });
+    assert.equal(latePreferenceApiResponse.status, 200, logs);
+    const latePreferenceApiResult = await latePreferenceApiResponse.json();
+    assert.equal(latePreferenceApiResult.timetables[0].courses[0].offeringId, 'after-six');
+    assert.equal(latePreferenceApiResult.timetables.some(tt => tt.courses[0].offeringId === 'before-six'), false);
+    const earlyOnlyResponse = await fetch(`${base}/optimize`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ subjects: [{ courseCode: 'CSE9002', courseName: 'Early-only regression', credits: 3, options: [
+        { offeringId: 'early-only', facultyName: 'Faculty Early', slot: 'A11', slots: ['A11'], slotVerificationStatus: 'CONFIRMED_THEORY', seatState: 'OPEN', seatsAvailable: 5, componentType: 'Theory' },
+      ] }], preferences: { mode: 'PLANNING', timePreference: 'evening' }, topN: 1 }) });
+    assert.equal(earlyOnlyResponse.status, 200, logs);
+    const earlyOnly = await earlyOnlyResponse.json();
+    assert.deepEqual(earlyOnly.timetables, []);
+    assert.match(earlyOnly.infeasibleExplanation, /Evening mode.*08:30 AM class/);
+
+    const continuityResponse = await fetch(`${base}/optimize`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ subjects: [{ courseCode: 'CSE9003', courseName: 'Weekly continuity regression', credits: 3, options: [
+        { offeringId: 'continuous', facultyName: 'Faculty A', slot: 'A21+A14', slots: ['A21', 'A14'], slotVerificationStatus: 'CONFIRMED_THEORY', seatState: 'OPEN', seatsAvailable: 5, componentType: 'Theory' },
+        { offeringId: 'late-but-gapped', facultyName: 'Faculty B', slot: 'A14+C21', slots: ['A14', 'C21'], slotVerificationStatus: 'CONFIRMED_THEORY', seatState: 'OPEN', seatsAvailable: 5, componentType: 'Theory' },
+      ] }], preferences: { mode: 'PLANNING', timePreference: 'evening' }, topN: 5 }) });
+    assert.equal(continuityResponse.status, 200, logs);
+    const continuityResult = await continuityResponse.json();
+    assert.equal(continuityResult.timetables[0].courses[0].offeringId, 'continuous');
+    assert.equal(continuityResult.timetables[0].score.totalWeeklyGaps, 0);
 
     const selectedIds = {
       CSE1001: parsed.subjects[0].options[0].offeringId,

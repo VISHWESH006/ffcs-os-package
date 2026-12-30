@@ -1,93 +1,71 @@
 # Timetable optimization behavior
 
-## Recovered requirements and constraint classes
+## Hard constraints
 
-### Hard scheduling constraints
+- Every requested course receives exactly one eligible offering.
+- Every selected offering must have a faculty identity and a confirmed, exact slot mapping. Every atomic slot in a combined offering is expanded into its own weekly meeting; unknown or ambiguous slot codes are rejected with a specific reason.
+- Selected offerings reserve every mapped day and period. No overlapping course meetings are allowed.
+- `LIVE_REGISTRATION` requires a known positive seat count. `PLANNING` retains full and unknown-seat offerings.
+- A supplied `selectedOfferings` entry fixes that course to the exact offering ID and metadata. A mode eligibility failure is reported; another section is never substituted.
+- Evening mode excludes every offering whose expanded weekly meetings include period 1 (08:30 AM), including composite offerings. The independent validator enforces the same rule.
+- A known building travel duration must fit between consecutive same-day classes. Unknown buildings and routes stay unknown and do not invent a distance.
+- Every returned timetable is independently checked for complete course coverage, exact offering identity and metadata, mapping, seats, clashes, and known travel.
 
-- Every requested course must appear exactly once; a course is never silently dropped.
-- Each selected offering must have a verified slot and a faculty identity. Combined slots expand to all atomic meetings.
-- No two selected courses may overlap in any expanded meeting.
-- `LIVE_REGISTRATION` requires known, positive seats. `PLANNING` may retain full or unknown-seat offerings.
-- A student's exact selected offering must remain selected and pass the same slot, seat-mode, and full-timetable clash validation.
-- In the selected `evening` policy, offerings containing an 08:30 meeting are excluded. This is the explicit Evening boundary; it is not a general early-class preference.
+Preferences never override a hard constraint. Faculty ratings do not affect eligibility or ranking.
 
-The independent final validator checks course coverage, offering identity, verified slots, registration-mode seat eligibility, Evening's 08:30 boundary, and clashes. It does not reject a timetable for a soft preference.
+## Authoritative slot map and lunch
 
-### Selected scheduling policy
+`backend/data/slots.csv` is the only slot map. The backend optimizer, independent validator, and frontend timetable display consume its parsed rows; the frontend uses `GET /api/slots`. The seven teaching periods follow the CSV order. Lunch lies between periods 3 and 4 and is not a teaching period or a continuity gap.
 
-`timePreference` (`morning`, `evening`, or `balanced`) is separate from registration `mode` (`PLANNING` or `LIVE_REGISTRATION`). Morning and Evening policy tiers rank eligible complete schedules before the general soft score:
+Each day is evaluated as two independent sessions: periods 1–3 and periods 4–7. For each nonempty session, internal idle gaps are `last - first + 1 - occupied`. Empty periods before the first or after the last meeting do not count. A day with no classes has zero gaps. Thus periods 3 and 4 on the same day have zero gaps between them.
 
-- **Morning:** minimize meetings starting at or after 13:15; then minimize the sum of verified actual end times for each teaching day's last class; then compare the complete soft score. Afternoon classes remain eligible. The fallback note reports when returned alternatives include post-lunch meetings.
-- **Evening:** exclude offerings containing 08:30; then minimize meetings before 13:15; then minimize 10:05 fallback meetings, which puts an 11:40 fallback ahead of 10:05; then compare the complete soft score. The fallback note describes returned alternatives that use an earlier period.
-- **Balanced:** use the complete soft score without Morning/Evening policy tiers.
+## Lexicographic optimization
 
-These selected-mode policy tiers are a separate ranking layer. They do not turn soft preferences into feasibility rules. Enumeration retains the best `topN` across complete feasible assignments, not just a truncated CP-SAT candidate pool.
+CP-SAT solves integer objectives in order and fixes each proven optimum before moving to the next. A lower priority cannot trade away a continuity improvement:
 
-### Soft preferences
+1. **Weekly internal gaps**, summed over the morning and afternoon sessions.
+2. **Selected class-time preference**: Morning first minimizes the number of occupied periods 4–7 across active teaching days, then minimizes the sum of each active day final occupied period. Evening first applies its period-1 hard exclusion, then minimizes `6 - first occupied period`; Balanced applies no early/late objective.
+3. **Preferred day off**, only when a weekday is selected.
+4. **Maximum gap preference**: among schedules tied on total gaps, penalizes internal gaps above the chosen maximum. It is soft.
+5. **Known walking time**, when `walkingPriority` is enabled; only mapped distances are considered.
+6. AB02 transitions, isolated teaching days, optional lunch occupancy, then weekday coverage.
 
-- **Day Scholar:** prefer every teaching day to finish by 18:00 and prefer earlier daily finishes. A later class remains eligible and receives a lower score. The score uses the verified end time of each day's final class; it does not optimize campus-day count.
-- **Lunch:** when `mandatoryLunch` is enabled, prefer the lunch-adjacent period to remain free. Using both 11:40 and 13:15 on the same day incurs an additional score cost. The name is retained for API compatibility; it is never a hard constraint. Day Scholar and lunch are independent.
-- **Compactness:** `maxGap` changes gap penalties. `maxGap: 0` increases the penalty for genuine gaps; it never rejects a timetable.
-- **Preferred day off:** lower score if the selected day has classes; the schedule remains eligible.
-- **Venue travel:** `walkingPriority` only scores known distances between confirmed physical buildings. Unknown mappings remain unknown; unknown travel cannot reject or favor a schedule.
-- **Time preference:** outside the separate Morning/Evening policy tiers, its score is part of the general soft score.
+The legacy `dayScholar` request field is accepted for compatibility but is ignored. It has no effect on Morning, Evening, or Balanced optimization, and the compatibility score field `dayScholarPenalty` is always zero.
 
-The retired “Avoid the earliest classes” control is ignored for compatibility. Saturday is not penalized without a recovered active user preference. Faculty ratings, difficulty, and attendance preferences remain excluded from optimization.
+The “Keep the lunch period free” setting remains a soft preference: it reduces use of 11:40 and 13:15 periods, with an additional cost when both occur on one day. Lunch is never a hard prohibition. If no zero-gap schedule exists, the solver keeps the minimum-gap valid tier and returns it.
 
-## Score weights and penalty boundaries
+## Proof and alternatives
 
-`compute_score` retains its existing top-level weights:
+The optimizer uses one CP-SAT Boolean per candidate offering and exactly-one constraints per required course. It explores weekly combinations, applies hard clashes and known travel constraints, and then fixes the proven minimum gap and selected-time-preference tiers before enumerating alternatives. It ranks alternatives in that tier by the remaining preferences and a stable offering signature. Manual locks remain fixed in every alternative.
 
-| Score component | Weight |
-|---|---:|
-| Official-period gap compactness | 30% |
-| Configured preference match | 25% |
-| Verified venue travel | 20% |
-| Lunch | 15% |
-| Time preference | 10% |
+All CP-SAT stages share one absolute 20-second deadline, including alternative enumeration. An objective value is fixed only after that stage returns `OPTIMAL`. A `FEASIBLE` result retains and independently validates its incumbent, stops lower-priority stages, and never fixes that unproven value. In particular, an incomplete first continuity stage does not become a proven minimum-gap constraint. The second-stage optimum is fixed only after it is proven, so later objectives cannot worsen either proven tier.
 
-The weights are normalized over the components present. Travel is omitted when disabled or when no verified transition can be scored. Within the preference-match component, only selected preferences participate: a selected preferred day and Day Scholar finish score are averaged when both are enabled; an unset preference contributes no penalty. When Day Scholar is the only selected preference in this component, it receives the full 25% component weight. Morning/Evening policy tiers rank before this weighted score as described above.
+For a nonempty result, `optimizationOptimal` is true only when all ranked preference tiers are proven and alternative enumeration completes. If a lower-priority solve is interrupted, exhaustive enumeration of the fully proven continuity/time tier can still establish the remaining preference ranking. False means the returned timetable is feasible but its global optimality is unproven. An empty result with `optimizationOptimal: true` and a hard-constraint explanation is proven infeasible; an empty result with `optimizationOptimal: false` and an incomplete note is unknown or interrupted, not proven infeasible. The response does not expose a separate raw CP-SAT status enum. `enumerationComplete` reports whether the restricted alternative tier was fully enumerated. `feasibleCount` counts complete assignments visited by the enumeration callback, not the total possible feasible schedule count or only the returned top-N.
 
-The Day Scholar subscore is computed per teaching day from verified period end times. Finishes by 18:00 score from 0.9 to 1.0, with earlier finishes slightly preferred. Finishes after 18:00 score below 0.9 and decline linearly to 0 at the latest official finish. The Day Scholar setting contributes through the configured preference-match component; it cannot override hard constraints or make an otherwise-valid schedule infeasible.
+The returned score fields are presentation diagnostics. In particular, `overall` is not a weighted substitute for the lexicographic CP-SAT ranking and does not decide feasibility or schedule order.
 
-Gap ordering comes from the seven unique periods in `backend/data/slots.csv`. Consecutive official periods have no artificial gap; omitted periods between classes count as genuine gaps.
-
-## Search and optimality
-
-CP-SAT enumerates clash-free complete assignments for up to eight seconds. The callback scores each full assignment and retains up to the requested top N. `feasibleCount` is the number visited, not the number returned. It is the total feasible count only when `optimizationOptimal: true`. If enumeration times out, the optimizer returns the best assignments visited so far and reports global optimality as unproven.
-
-## Venue travel limits
-
-Only confirmed physical `FacultyOption.building` codes and directed edges present in `backend/data/buildings.csv` contribute. Room strings are not parsed into building codes by the scoring function. Unknown transitions are counted separately; travel score is `null` when no transition is mapped. If only some transitions are mapped, the score covers those known transitions and exposes the unknown count. Unknown mappings are not assigned zero minutes, and no global travel optimum is claimed. Current venue/building mappings have not been independently verified for completeness or provenance.
-
-## Compatibility fields with unresolved semantics
-
-`maxClassesPerDay` remains accepted by the request model, but the optimizer does not enforce it and the current planner has no control for it. Older API documentation describes it as a hard cap but gives a different default than the current model; available project history does not resolve whether a combined offering should count as one class or multiple periods. It is therefore not silently imposed as a new hard rule.
-
-`avoidEarlyMorning` and `avoidSaturday` remain accepted for older clients but are ignored. This preserves request compatibility without applying preferences that were removed or are not currently selected in the planner.
-
-## Actual implementation flow
+## Actual code flow
 
 ```mermaid
 flowchart TD
-  A[Request courses and preferences] --> B{Valid preference enums?}
-  B -- No --> X[API returns HTTP 400]
-  B -- Yes --> C[Filter missing faculty, unverified slots and mode-ineligible seats]
-  C --> D{Selected policy is Evening?}
-  D -- Yes --> E[Exclude offerings containing 08:30]
-  D -- No --> F[Keep all otherwise eligible offerings]
-  E --> G[Build one choice per required course]
-  F --> G
-  G --> H[CP-SAT hard no-overlap constraints]
-  H --> I[Enumerate complete feasible assignments for up to 8 seconds]
-  I --> J[Score complete schedules: gaps, configured preferences, lunch, known travel and time]
-  J --> K{Morning?}
-  K -- Yes --> L[Rank post-lunch count, actual daily finish sum, then soft score]
-  K -- No --> M{Evening?}
-  M -- Yes --> N[Rank pre-13:15 count, 10:05 fallback count, then soft score]
-  M -- No --> O[Rank by complete soft score]
-  L --> P[Keep top N and independently validate hard constraints]
-  N --> P
-  O --> P
-  P --> Q[Return visited count, optimality and accurate fallback note]
+  A[Frontend posts courses, preferences, and partial locks] --> B[API forwards request to Python optimizer]
+  B --> C[Validate faculty, exact slot map, lock identity, and seat mode]
+  C --> D[One Boolean choice per eligible offering; exactly one per course]
+  D --> E[Hard overlap and known consecutive-travel constraints]
+  E --> F[Minimize morning and afternoon internal gaps]
+  F --> G{Gap stage OPTIMAL?}
+  G -->|OPTIMAL| H[Fix proven gap optimum]
+  G -->|FEASIBLE| X[Return validated incumbent as incomplete; do not fix gap value]
+  H --> I[Morning: minimize afternoon occupancy, then daily finish; Evening: later start; Balanced: no time objective]
+  I --> J{Selected time stage OPTIMAL?}
+  J -->|OPTIMAL| K[Fix proven time-preference optimum]
+  J -->|FEASIBLE| Y[Return validated incumbent; keep proven continuity tier]
+  K --> L[Apply remaining enabled soft preferences lexicographically]
+  L --> M[Enumerate and rank alternatives in the best proven prefix]
+  M --> N[Independently validate exact offerings, times, seats, clashes, and travel]
+  N --> O[Return schedules and proof status]
 ```
+
+## Limits
+
+Walking preference and hard travel checks use only known routes in `backend/data/buildings.csv`. Unknown mappings are not treated as zero travel. No global travel optimum is claimed. A no-gap explanation is not inferred from an incomplete search; the response reports the achieved gap count and solver proof status.

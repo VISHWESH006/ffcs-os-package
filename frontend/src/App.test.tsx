@@ -2,11 +2,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import App from './App';
 import type { Course, OptimizeResult, ParseResult, Preferences, RankedTimetable } from './types';
-import { EMPTY_STATE } from './utils/storage';
+import { EMPTY_STATE, readStoredState } from './utils/storage';
 import { hasCurrentValidation, makeValidatedExport } from './utils/validated-export';
 
 const api = vi.hoisted(() => ({
   checkApiHealth: vi.fn(async () => true),
+  listSlots: vi.fn(async () => [
+    { slotCode: 'A11', day: 'MON', timeStart: '08:30', timeEnd: '10:00', slotType: 'THEORY' },
+    { slotCode: 'B11', day: 'MON', timeStart: '10:05', timeEnd: '11:35', slotType: 'THEORY' },
+    { slotCode: 'C11', day: 'MON', timeStart: '11:40', timeEnd: '13:10', slotType: 'THEORY' },
+    { slotCode: 'A21', day: 'MON', timeStart: '13:15', timeEnd: '14:45', slotType: 'THEORY' },
+    { slotCode: 'A14', day: 'MON', timeStart: '14:50', timeEnd: '16:20', slotType: 'THEORY' },
+    { slotCode: 'B21', day: 'MON', timeStart: '16:25', timeEnd: '17:55', slotType: 'THEORY' },
+    { slotCode: 'C21', day: 'MON', timeStart: '18:00', timeEnd: '19:30', slotType: 'THEORY' },
+  ]),
   parseImport: vi.fn(),
   optimize: vi.fn(),
   listSaved: vi.fn(async () => []),
@@ -60,6 +69,15 @@ describe('student timetable workflow', () => {
     localStorage.clear();
     vi.clearAllMocks();
     api.checkApiHealth.mockResolvedValue(true);
+    api.listSlots.mockResolvedValue([
+      { slotCode: 'A11', day: 'MON', timeStart: '08:30', timeEnd: '10:00', slotType: 'THEORY' },
+      { slotCode: 'B11', day: 'MON', timeStart: '10:05', timeEnd: '11:35', slotType: 'THEORY' },
+      { slotCode: 'C11', day: 'MON', timeStart: '11:40', timeEnd: '13:10', slotType: 'THEORY' },
+      { slotCode: 'A21', day: 'MON', timeStart: '13:15', timeEnd: '14:45', slotType: 'THEORY' },
+      { slotCode: 'A14', day: 'MON', timeStart: '14:50', timeEnd: '16:20', slotType: 'THEORY' },
+      { slotCode: 'B21', day: 'MON', timeStart: '16:25', timeEnd: '17:55', slotType: 'THEORY' },
+      { slotCode: 'C21', day: 'MON', timeStart: '18:00', timeEnd: '19:30', slotType: 'THEORY' },
+    ]);
     api.parseImport.mockResolvedValue({ schemaVersion: '1.5.0', subjects: courseData, errors: [], warnings: [], rejectedRecords: [], totalParsed: 4, invalidRecords: 0, validIncompleteRecords: 0, optimizerCompatibleRecords: 4, possibleMatches: [], extractionMetadata: {} } satisfies ParseResult);
     api.optimize.mockImplementation(async (_courses: Course[], preferences: Preferences) => {
       const map = preferences.selectedOfferings;
@@ -67,7 +85,9 @@ describe('student timetable workflow', () => {
         return result(map, [{ courseCodes: ['CSE1001', 'MAT1001'], offeringIds: ['cse-a', 'mat-a'], slots: ['A11'], reason: 'SLOT_CLASH' }]);
       }
       if (map) return result(map);
-      return { ...result(), feasibleCount: 2, timetables: [timetable({ CSE1001: 'cse-a', MAT1001: 'mat-b' }), timetable({ CSE1001: 'cse-b', MAT1001: 'mat-a' })] };
+      const alternate = timetable({ CSE1001: 'cse-b', MAT1001: 'mat-a' });
+      alternate.rank = 2;
+      return { ...result(), feasibleCount: 2, timetables: [timetable({ CSE1001: 'cse-a', MAT1001: 'mat-b' }), alternate] };
     });
   });
 
@@ -88,7 +108,6 @@ describe('student timetable workflow', () => {
     expect(await screen.findByText('Validated timetable saved.')).toBeInTheDocument();
     expect(api.optimize).toHaveBeenCalledTimes(2); // Selection validation plus a fresh backend check immediately before save.
     expect(api.saveTimetable).toHaveBeenCalledWith('My timetable', '{"schemaVersion":"1.5.0","courses":[]}', expect.objectContaining({ mode: 'LIVE_REGISTRATION' }), ['CSE1001', 'MAT1001'], { CSE1001: 'cse-a', MAT1001: 'mat-b' });
-    fireEvent.click(screen.getByRole('button', { name: 'Prefer later classes' }));
     expect(screen.queryByRole('button', { name: /export json/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /course workspace/i }));
 
@@ -135,6 +154,26 @@ describe('student timetable workflow', () => {
     expect(screen.queryByText('Generic infeasibility explanation')).not.toBeInTheDocument();
   });
 
+  it('explains Evening 08:30 locked-offering rejection with the correct recovery', async () => {
+    api.optimize.mockResolvedValueOnce({
+      ...result({ CSE1001: 'cse-a' }), timetables: [], selectionValid: false,
+      selectionErrors: [{ courseCode: 'CSE1001', offeringId: 'cse-a', reason: 'EVENING_0830_EXCLUDED' }],
+      excludedOfferings: [{ courseCode: 'CSE1001', facultyName: 'Faculty A', slot: 'A11',
+        reason: 'Evening mode excludes offerings containing an 08:30 AM class.' }],
+      selectionConflicts: [],
+      infeasibleExplanation: 'Cannot schedule CSE1001 in Evening mode because it contains an 08:30 AM class.',
+    });
+    render(<App />);
+    await importFixture();
+    fireEvent.click(within(courseCard('CSE1001')).getByRole('button', { name: 'Expand offerings' }));
+    fireEvent.click(within(courseCard('CSE1001')).getAllByRole('button', { name: 'Choose offering' })[0]);
+    fireEvent.click(screen.getByRole('button', { name: /timetable builder/i }));
+    fireEvent.change(screen.getByLabelText('Class-time preference'), { target: { value: 'evening' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Show schedule options' }));
+    expect(await screen.findByText(/Evening mode excludes offerings containing an 08:30 AM class/)).toBeInTheDocument();
+    expect(screen.getByText(/Change the time preference to Morning or Balanced, or select another offering/)).toBeInTheDocument();
+  });
+
   it('ignores an older validation response after a rapid required-course change', async () => {
     render(<App />);
     await importFixture();
@@ -158,13 +197,33 @@ describe('student timetable workflow', () => {
     expect(screen.queryByRole('button', { name: /save timetable/i })).not.toBeInTheDocument();
   });
 
-  it('keeps the removed slot explorer out of navigation while exposing the planner controls', async () => {
+  it('keeps the removed slot explorer out of navigation and exposes scheduling preferences', async () => {
     render(<App />);
     await importFixture();
     expect(screen.queryByRole('button', { name: /slot explorer/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: /timetable builder/i }));
     expect(screen.getByRole('button', { name: /keep the lunch period free/i })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getAllByRole('combobox')[1]).toHaveValue('flexible');
+    expect(screen.getByLabelText('Class-time preference')).toBeInTheDocument();
+    const dayOff = screen.getByText('Preferred day off').closest('label')!;
+    expect(screen.queryByText('Student routine')).not.toBeInTheDocument();
+    expect(screen.getByText('Maximum gap between classes').closest('label')).toBeInTheDocument();
+    expect(within(dayOff).queryByRole('option', { name: 'Saturday' })).not.toBeInTheDocument();
+  });
+
+  it('sends the selected schedule preferences through the existing optimizer request', async () => {
+    render(<App />);
+    await importFixture();
+    fireEvent.click(screen.getByRole('button', { name: /timetable builder/i }));
+    fireEvent.change(screen.getByLabelText('Class-time preference'), { target: { value: 'morning' } });
+    fireEvent.change(screen.getByText('Preferred day off').closest('label')!.querySelector('select')!, { target: { value: 'MON' } });
+    fireEvent.change(screen.getByText('Maximum gap between classes').closest('label')!.querySelector('select')!, { target: { value: '0' } });
+    fireEvent.click(screen.getByRole('button', { name: /show schedule options/i }));
+    await waitFor(() => expect(api.optimize).toHaveBeenCalled());
+    expect(api.optimize).toHaveBeenCalledWith(expect.any(Array), expect.objectContaining({
+      timePreference: 'morning', preferredFreeDay: 'MON', maxGap: 0, mandatoryLunch: true,
+    }), 20);
+    const lastOptimizeCall = api.optimize.mock.calls[api.optimize.mock.calls.length - 1];
+    expect((lastOptimizeCall?.[1] as Record<string, unknown>)).not.toHaveProperty('dayScholar');
   });
 
   it('requires backend validation before displaying save or export actions', async () => {
@@ -175,22 +234,27 @@ describe('student timetable workflow', () => {
     expect(screen.queryByRole('button', { name: /save timetable/i })).not.toBeInTheDocument();
   });
 
-  it('keeps lunch preference independent of day scholar routine', async () => {
+  it('toggles lunch as a soft preference', async () => {
     render(<App />);
     await importFixture();
     fireEvent.click(screen.getByRole('button', { name: /timetable builder/i }));
-    const routine = screen.getAllByRole('combobox')[1];
     const lunch = screen.getByRole('button', { name: /keep the lunch period free/i });
     expect(lunch).toHaveAttribute('aria-pressed', 'true');
     fireEvent.click(lunch);
     expect(lunch).toHaveAttribute('aria-pressed', 'false');
-    fireEvent.change(routine, { target: { value: 'day-scholar' } });
     expect(lunch).toHaveAttribute('aria-pressed', 'false');
     expect(lunch).toBeEnabled();
-    fireEvent.change(routine, { target: { value: 'flexible' } });
-    expect(lunch).toHaveAttribute('aria-pressed', 'false');
     fireEvent.click(lunch);
     expect(lunch).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('removes a legacy Day Scholar preference when restoring local planner state', () => {
+    localStorage.setItem('ffcs-student-planner-v1:anonymous', JSON.stringify({
+      ...EMPTY_STATE,
+      preferences: { ...EMPTY_STATE.preferences, dayScholar: true },
+    }));
+    const restored = readStoredState(EMPTY_STATE);
+    expect(restored.value.preferences).not.toHaveProperty('dayScholar');
   });
 
   it('exports the exact selected offering IDs only for a current backend validation', () => {

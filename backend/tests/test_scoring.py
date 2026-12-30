@@ -1,569 +1,611 @@
-"""Optimizer integrity tests (faculty ratings must not affect results)."""
+"""Regression tests for deterministic lexicographic timetable optimization."""
 import pytest
 
 from backend.data_loader import DataStore
-from backend.models import FacultyOption, OptimizeInput, PreferencesInput, Subject
-from backend.optimizer import (
-    TimetableSolutionCallback, _official_periods, _schedule_final_valid,
-    _score_day_scholar_meetings,
-    _score_gaps, _score_lunch, compute_score, optimize, slots_clash,
-)
+from backend.models import FacultyOption, OptimizeInput, PreferencesInput, RankedTimetable, Subject
+from backend.optimizer import (_official_periods, _schedule_final_valid, _schedule_metrics,
+                               compute_score, expand_slot, optimize, slots_clash)
 
 
-def _option(slot="A11", seats=None, state="UNKNOWN", faculty="Faculty A", status="CONFIRMED_THEORY"):
+def option(slot, faculty="Faculty A", building="AB01", seats=10, state="AVAILABLE", oid=None):
     return FacultyOption(facultyName=faculty, slot=slot, rawSlot=slot, slots=slot.split("+"),
-                         slotVerificationStatus=status, venue="AB01-101", building="AB01",
-                         seatsAvailable=seats, availableSeats=seats, seatState=state,
-                         componentType="Theory")
+        slotVerificationStatus="CONFIRMED_THEORY", venue=f"{building}-101" if building else None,
+        building=building, seatsAvailable=seats, availableSeats=seats, totalSeats=60,
+        seatState=state, componentType="Theory", offeringId=oid or f"{faculty}:{slot}")
 
 
-def _subject(code, *options):
+def subject(code, *options):
     return Subject(courseCode=code, courseName=code, credits=3, options=list(options))
+
+
+def run(subjects, **preferences):
+    return optimize(OptimizeInput(subjects=subjects,
+        preferences=PreferencesInput(mode="PLANNING", **preferences), topN=20))
 
 
 def setup_function():
     DataStore.load()
 
 
-def test_planning_keeps_zero_and_unknown_seats():
-    result = optimize(OptimizeInput(subjects=[
-        _subject("CSE1001", _option("A11", 0, "FULL")),
-        _subject("MAT1001", _option("B11", None, "UNKNOWN", "Faculty B")),
-    ], preferences=PreferencesInput(mode="PLANNING"), topN=3))
-    assert result.feasibleCount > 0
+def test_only_official_seven_teaching_periods_are_used():
+    assert _official_periods() == [("08:30","10:00"),("10:05","11:35"),("11:40","13:10"),
+        ("13:15","14:45"),("14:50","16:20"),("16:25","17:55"),("18:00","19:30")]
+    assert len(DataStore.slot_times) == 42
+    for slot in DataStore.slots:
+        assert expand_slot(slot.slotCode) == [(slot.day, slot.timeStart, slot.timeEnd, slot.slotCode)]
 
 
-def test_live_registration_rejects_zero_and_unknown_seats_with_reasons():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001",
-        _option("A11", 0, "FULL"), _option("B11", None, "UNKNOWN", "Faculty B"))],
-        preferences=PreferencesInput(mode="LIVE_REGISTRATION")))
+def test_unknown_atomic_slot_is_rejected_with_specific_exclusion():
+    result = run([subject("CSE1001", option("Z99", oid="unknown"))])
+    assert not result.timetables
+    assert "Z99" in result.excludedOfferings[0]["reason"]
+
+
+def test_unverified_slot_or_missing_faculty_never_produces_a_timetable():
+    invalid_slot = option("A11", oid="unverified")
+    invalid_slot.slotVerificationStatus = "CONTAINS_UNVERIFIED"
+    missing_faculty = option("B11", faculty=None, oid="no-faculty")
+    result = run([subject("CSE1001", invalid_slot), subject("MAT1001", missing_faculty)])
+    assert not result.timetables
+    assert result.infeasibleCourses == ["CSE1001", "MAT1001"]
+    assert {entry["offeringId"] for entry in result.excludedOfferings} == {"unverified", "no-faculty"}
+
+
+def test_composite_slot_expands_every_weekly_meeting():
+    expanded = expand_slot("A21+A22+A23")
+    assert expanded == [("MON", "13:15", "14:45", "A21"),
+                        ("WED", "13:15", "14:45", "A22"),
+                        ("FRI", "13:15", "14:45", "A23")]
+
+
+@pytest.mark.parametrize("left,right,expected", [
+    ("AB01","AB01",0), ("AB02","AB02",0), ("AB01","AB02",1), ("AB02","AB01",1),
+    ("AB02","AR",1), ("AR","AB02",1), ("AB02","LC",1), ("LC","AB02",1),
+])
+def test_ab02_transition_definition(left, right, expected):
+    values = _schedule_metrics([option("A11", building=left), option("B11","Other",right)], False)
+    assert values["ab02"] == expected
+
+
+def test_transitions_on_different_days_do_not_count():
+    assert _schedule_metrics([option("A11",building="AB02"), option("D11","Other","AR")],False)["ab02"] == 0
+
+
+def test_zero_transition_tier_wins_over_later_schedule_with_transition():
+    result = run([subject("CSE1001",
+        option("A11",building="AB01",oid="zero"),
+        option("B11",building="AB02",oid="transition")),
+        subject("MAT1001",option("B11","Math","AB01",oid="math"))])
+    assert result.timetables
+    assert all(tt.courses[0].offeringId == "zero" for tt in result.timetables)
+    assert all(tt.score.ab02Transitions == 0 for tt in result.timetables)
+
+
+def test_evening_prefers_later_start_when_continuity_is_equal():
+    later = run([subject("CSE1001", option("A11",oid="early"), option("B21",oid="late"))], timePreference="evening")
+    assert later.timetables[0].courses[0].offeringId == "late"
+    assert {tt.courses[0].offeringId for tt in later.timetables} == {"late"}
+    early_only = run([subject("CSE1001",option("A11",oid="only"))])
+    assert early_only.timetables and early_only.timetables[0].courses[0].offeringId == "only"
+
+
+def test_evening_excludes_0830_but_keeps_later_offerings_and_composite_validation():
+    result = run([subject("CSE1001", option("A11+C11", oid="composite-early"),
+                            option("B21", oid="later"))], timePreference="evening")
+    assert result.timetables
+    assert {tt.courses[0].offeringId for tt in result.timetables} == {"later"}
+    assert any(item["offeringId"] == "composite-early" and "08:30" in item["reason"]
+               for item in result.excludedOfferings)
+
+
+def test_evening_only_0830_is_infeasible_and_locked_choice_has_specific_error():
+    only = option("A11", oid="only-early")
+    result = run([subject("CSE1001", only)], timePreference="evening")
+    assert not result.timetables
     assert result.infeasibleCourses == ["CSE1001"]
-    assert len(result.excludedOfferings) == 2
+    assert result.optimizationOptimal is True
+    assert result.optimizationNote == "Hard eligibility constraints proven infeasible."
+    assert "08:30" in result.infeasibleExplanation
+    assert result.excludedOfferings[0]["offeringId"] == "only-early"
+
+    locked = optimize(OptimizeInput(subjects=[subject("CSE1001", only)], preferences=PreferencesInput(
+        mode="PLANNING", timePreference="evening", selectedOfferings={"CSE1001": "only-early"})))
+    assert not locked.timetables
+    assert locked.selectionValid is False
+    assert locked.selectionErrors[0]["reason"] == "EVENING_0830_EXCLUDED"
+    assert "08:30" in locked.infeasibleExplanation
 
 
-def test_unverified_and_missing_faculty_are_never_optimized():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001",
-        _option("A11+ZZ99", 10, "AVAILABLE", status="CONTAINS_UNVERIFIED"),
-        _option("B11", 10, "AVAILABLE", faculty=None))], preferences=PreferencesInput()))
-    assert result.feasibleCount == 0
-    assert len(result.excludedOfferings) == 2
-
-
-def test_multiple_atomic_slots_expand_and_clash():
-    assert slots_clash("A11+A12", "A12")
-    result = optimize(OptimizeInput(subjects=[
-        _subject("CSE1001", _option("A11+A12", 10, "AVAILABLE")),
-        _subject("MAT1001", _option("A12", 10, "AVAILABLE", "Faculty B")),
-    ], preferences=PreferencesInput()))
-    assert result.feasibleCount == 0
-    assert result.infeasibleExplanation
-
-
-def test_official_period_order_comes_from_all_seven_verified_periods():
-    assert _official_periods() == [
-        ("08:30", "10:00"), ("10:05", "11:35"), ("11:40", "13:10"),
-        ("13:15", "14:45"), ("14:50", "16:20"), ("16:25", "17:55"),
-        ("18:00", "19:30"),
-    ]
-
-
-def test_gap_score_treats_consecutive_official_periods_as_continuous():
-    assert _score_gaps([_option("A11"), _option("B11", faculty="Faculty B")], 0) == 1.0
-    assert _score_gaps([_option("A11"), _option("C11", faculty="Faculty B")], 0) < 1.0
-
-
-def test_teacher_ratings_do_not_change_timetable_score_or_selected_faculty_data():
-    a = _option("A11", 10, "AVAILABLE", "Faculty A")
-    b = _option("A11", 10, "AVAILABLE", "Faculty B")
-    subject = _subject("CSE1001", a, b)
-    score_a = compute_score([(subject, a)], PreferencesInput())
-    score_b = compute_score([(subject, b)], PreferencesInput())
-    assert score_a.overall == score_b.overall
-    result = optimize(OptimizeInput(subjects=[subject], preferences=PreferencesInput(), topN=5))
+@pytest.mark.parametrize("time_preference", ["morning", "balanced"])
+def test_morning_and_balanced_can_select_0830(time_preference):
+    result = run([subject("CSE1001", option("A11", oid="early"))], timePreference=time_preference)
     assert result.timetables
-    assert all(c.overallRating is None and c.confidenceScore is None for tt in result.timetables for c in tt.courses)
-    assert {c.facultyName for tt in result.timetables for c in tt.courses} == {"Faculty A", "Faculty B"}
+    assert result.timetables[0].courses[0].offeringId == "early"
 
 
-def test_required_course_is_not_silently_dropped():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("XYZ99", 10, "AVAILABLE", status="CONTAINS_UNVERIFIED"))],
-        preferences=PreferencesInput()))
-    assert result.infeasibleCourses == ["CSE1001"]
-    assert "no available or verified offerings" in result.infeasibleExplanation
+def test_morning_prioritizes_fewer_afternoon_periods_before_daily_finish():
+    result = run([subject("CSE1001", option("A11+E21", oid="one-afternoon"),
+                            option("C11", oid="no-afternoon"))], timePreference="morning")
+    assert result.timetables[0].courses[0].offeringId == "no-afternoon"
 
 
-def test_student_selected_offering_is_preserved_and_returned():
-    chosen = _option("A11", 0, "FULL", "Faculty B")
-    chosen.offeringId = '["CSE1001","THEORY",["A11"],"FACULTY B","AB01-101"]'
-    other = _option("B11", 10, "AVAILABLE", "Faculty A")
-    other.offeringId = "other-offering"
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", chosen, other)],
-        preferences=PreferencesInput(mode="PLANNING", selectedOfferings={"CSE1001": chosen.offeringId})))
-    assert result.selectionValid is True
-    assert result.timetables[0].courses[0].facultyName == "Faculty B"
-    assert result.timetables[0].courses[0].offeringId == chosen.offeringId
-    assert result.timetables[0].courses[0].seatState == "FULL"  # PLANNING keeps full classes visible.
+def test_morning_uses_earlier_finish_when_afternoon_counts_match():
+    result = run([subject("CSE1001", option("A11", oid="early-finish"),
+                            option("C11", oid="later-finish"))], timePreference="morning")
+    assert result.timetables[0].courses[0].offeringId == "early-finish"
 
 
-def test_student_selection_rejects_stale_ids_but_allows_unlocked_courses():
-    subject = _subject("CSE1001", _option("A11", 10, "AVAILABLE"))
-    unknown = optimize(OptimizeInput(subjects=[subject],
-        preferences=PreferencesInput(selectedOfferings={"CSE1001": "stale"})))
-    assert unknown.selectionValid is False
-    assert unknown.selectionErrors[0]["reason"] == "UNKNOWN_OFFERING"
-    missing = optimize(OptimizeInput(subjects=[subject],
-        preferences=PreferencesInput(selectedOfferings={})))
-    assert missing.selectionValid is True
-    assert missing.timetables
+def test_morning_prefers_earlier_finish_when_continuity_is_equal():
+    result = run([subject("CSE1001", option("A11",oid="early"), option("A21",oid="later"))], timePreference="morning")
+    assert result.timetables[0].courses[0].offeringId == "early"
+    assert result.timetables[0].score.lastClassByDay["MON"] == "10:00"
 
 
-def test_partial_offering_lock_keeps_exact_identity_and_allows_unlocked_exploration():
-    locked = _option("A11+A12+A13", 0, "FULL", "Chosen Faculty")
-    locked.offeringId = "locked-combined"
-    locked.venue = "AB02-119"
-    locked.building = "AB02"
-    alternate = _option("B11", 20, "AVAILABLE", "Other Faculty")
-    alternate.offeringId = "locked-alternate"
-    unlocked_a = _option("C11", 20, "AVAILABLE", "Flexible A")
-    unlocked_a.offeringId = "free-a"
-    unlocked_b = _option("D11", 20, "AVAILABLE", "Flexible B")
-    unlocked_b.offeringId = "free-b"
-    subjects = [_subject("CSE1001", locked, alternate), _subject("MAT1001", unlocked_a, unlocked_b)]
-    result = optimize(OptimizeInput(subjects=subjects, preferences=PreferencesInput(
-        mode="PLANNING", selectedOfferings={"CSE1001": "locked-combined"}), topN=10))
-    assert result.selectionValid is True
-    assert result.timetables
-    assert {tt.courses[0].offeringId for tt in result.timetables} == {"locked-combined"}
-    assert {tt.courses[0].facultyName for tt in result.timetables} == {"Chosen Faculty"}
-    assert {tt.courses[0].slot for tt in result.timetables} == {"A11+A12+A13"}
-    assert {tuple(tt.courses[0].slots) for tt in result.timetables} == {("A11", "A12", "A13")}
-    assert {tt.courses[0].venue for tt in result.timetables} == {"AB02-119"}
-    assert {tt.courses[1].offeringId for tt in result.timetables} == {"free-a", "free-b"}
-
-
-@pytest.mark.parametrize(
-    ("name", "locked_slot", "flexible_slots", "preferences", "top_flexible_id"),
-    [
-        ("morning", "A14+B14", ("A11", "A21"), {"timePreference": "morning"}, "flex-0"),
-        ("evening", "A14+B14", ("B11", "A21"), {"timePreference": "evening"}, "flex-1"),
-        ("preferred day off", "A14+B14", ("A13", "D11"), {"preferredFreeDay": "FRI"}, "flex-1"),
-        ("maximum gap", "A11", ("B11", "C11"), {"maxGap": 0}, "flex-0"),
-        ("lunch", "C11+C12", ("A21", "D21"), {"mandatoryLunch": True}, "flex-1"),
-        ("Day Scholar routine", "A14+B14", ("A11", "C21"), {"dayScholar": True}, "flex-0"),
-    ],
-    ids=lambda value: value if isinstance(value, str) else None,
-)
-def test_explicit_offering_lock_survives_each_soft_preference(name, locked_slot, flexible_slots, preferences, top_flexible_id):
-    locked = _option(locked_slot, 10, "AVAILABLE", "Locked Faculty")
-    locked.offeringId = "locked-offering"
-    locked.venue = "AB02-119"
-    flexible = [
-        _option(slot, 10, "AVAILABLE", f"Flexible Faculty {index}")
-        for index, slot in enumerate(flexible_slots)
-    ]
-    for index, option in enumerate(flexible):
-        option.offeringId = f"flex-{index}"
-    result = optimize(OptimizeInput(
-        subjects=[_subject("CSE1001", locked), _subject("MAT1001", *flexible)],
-        preferences=PreferencesInput(mode="PLANNING", selectedOfferings={"CSE1001": "locked-offering"}, **preferences),
-        topN=20,
-    ))
-
-    assert result.timetables, name
-    assert result.timetables[0].courses[1].offeringId == top_flexible_id, f"{name} preference should still rank unlocked choices"
-    assert {tt.courses[0].offeringId for tt in result.timetables} == {"locked-offering"}
-    assert {tt.courses[0].facultyName for tt in result.timetables} == {"Locked Faculty"}
-    assert {tt.courses[0].slot for tt in result.timetables} == {locked_slot}
-    assert {tuple(tt.courses[0].slots) for tt in result.timetables} == {tuple(locked_slot.split("+"))}
-    assert {tt.courses[0].venue for tt in result.timetables} == {"AB02-119"}
-    assert {tt.courses[1].offeringId for tt in result.timetables} == {option.offeringId for option in flexible}
-
-
-def test_ineligible_partial_lock_error_only_identifies_the_locked_course():
-    locked = _option("A11", 0, "FULL", "Chosen Faculty")
-    locked.offeringId = "locked-full"
-    unavailable_unlocked = _option("XYZ99", 10, "AVAILABLE", "Unverified Faculty", "CONTAINS_UNVERIFIED")
-    result = optimize(OptimizeInput(
-        subjects=[_subject("CSE1001", locked), _subject("MAT1001", unavailable_unlocked)],
-        preferences=PreferencesInput(mode="LIVE_REGISTRATION", selectedOfferings={"CSE1001": "locked-full"}),
-    ))
-    assert result.timetables == []
-    assert result.selectionErrors == [{"courseCode": "CSE1001", "reason": "OFFERING_NOT_ELIGIBLE"}]
-    assert {item["courseCode"] for item in result.excludedOfferings} == {"CSE1001", "MAT1001"}
-
-
-def test_locked_offering_is_not_substituted_when_seat_mode_excludes_it():
-    full = _option("A11", 0, "FULL", "Chosen Faculty")
-    full.offeringId = "locked-full"
-    available = _option("B11", 10, "AVAILABLE", "Other Faculty")
-    available.offeringId = "available-substitute"
-    subject = _subject("CSE1001", full, available)
-    planning = optimize(OptimizeInput(subjects=[subject], preferences=PreferencesInput(
-        mode="PLANNING", selectedOfferings={"CSE1001": "locked-full"})))
-    live = optimize(OptimizeInput(subjects=[subject], preferences=PreferencesInput(
-        mode="LIVE_REGISTRATION", selectedOfferings={"CSE1001": "locked-full"})))
-    assert planning.timetables[0].courses[0].offeringId == "locked-full"
-    assert live.timetables == []
-    assert live.selectionValid is False
-
-
-def test_student_selection_rejects_duplicate_ids_and_missing_faculty():
-    duplicate_a = _option("A11", 10, "AVAILABLE", "Faculty A")
-    duplicate_b = _option("B11", 10, "AVAILABLE", "Faculty B")
-    duplicate_a.offeringId = duplicate_b.offeringId = "duplicate"
-    ambiguous = optimize(OptimizeInput(subjects=[_subject("CSE1001", duplicate_a, duplicate_b)],
-        preferences=PreferencesInput(selectedOfferings={"CSE1001": "duplicate"})))
-    assert ambiguous.selectionErrors[0]["reason"] == "AMBIGUOUS_OFFERING"
-
-    no_faculty = _option("A11", 10, "AVAILABLE", faculty=None)
-    no_faculty.offeringId = "missing-faculty"
-    incomplete = optimize(OptimizeInput(subjects=[_subject("CSE1001", no_faculty)],
-        preferences=PreferencesInput(selectedOfferings={"CSE1001": "missing-faculty"})))
-    assert incomplete.selectionValid is False
-    assert incomplete.selectionErrors[0]["reason"] == "OFFERING_NOT_ELIGIBLE"
-
-
-def test_selected_unknown_seats_follow_registration_mode():
-    unknown = _option("A11", None, "UNKNOWN")
-    unknown.offeringId = "unknown-seats"
-    planning = optimize(OptimizeInput(subjects=[_subject("CSE1001", unknown)],
-        preferences=PreferencesInput(mode="PLANNING", selectedOfferings={"CSE1001": "unknown-seats"})))
-    live = optimize(OptimizeInput(subjects=[_subject("CSE1001", unknown)],
-        preferences=PreferencesInput(mode="LIVE_REGISTRATION", selectedOfferings={"CSE1001": "unknown-seats"})))
-    assert planning.selectionValid is True
-    assert live.selectionValid is False
-    assert live.selectionErrors[0]["reason"] == "OFFERING_NOT_ELIGIBLE"
-
-
-def test_final_validator_rejects_locked_offering_identity_and_metadata_substitution():
-    chosen = _option("A11+A12", 10, "AVAILABLE", "Chosen Faculty")
-    chosen.offeringId = "locked"
-    alternate = _option("B11", 10, "AVAILABLE", "Other Faculty")
-    alternate.offeringId = "other"
-    inp = OptimizeInput(subjects=[_subject("CSE1001", chosen, alternate)], preferences=PreferencesInput(
-        mode="PLANNING", selectedOfferings={"CSE1001": "locked"}))
-    valid = optimize(inp).timetables[0]
-    assert _schedule_final_valid(valid, inp)
-    valid.courses[0].offeringId = "other"
-    assert not _schedule_final_valid(valid, inp)
-    substituted = optimize(inp).timetables[0]
-    substituted.courses[0].facultyName = "Other Faculty"
-    assert not _schedule_final_valid(substituted, inp)
-    inp.preferences.selectedOfferings = {"UNKNOWN": "locked"}
-    unlocked_result = optimize(OptimizeInput(subjects=inp.subjects,
-        preferences=PreferencesInput(mode="PLANNING")))
-    assert not _schedule_final_valid(unlocked_result.timetables[0], inp)
-
-
-def test_student_faculty_change_is_revalidated_for_slot_clash():
-    a = _option("A11", 10, "AVAILABLE", "Faculty A")
-    a.offeringId = "a"
-    b1 = _option("B11", 10, "AVAILABLE", "Faculty B1")
-    b1.offeringId = "b1"
-    b2 = _option("A11", 10, "AVAILABLE", "Faculty B2")
-    b2.offeringId = "b2"
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", a), _subject("MAT1001", b1, b2)],
-        preferences=PreferencesInput(selectedOfferings={"CSE1001": "a", "MAT1001": "b2"})))
-    assert result.feasibleCount == 0
-    assert result.selectionValid is False
-    assert result.selectionConflicts == [{
-        "courseCodes": ["CSE1001", "MAT1001"], "offeringIds": ["a", "b2"],
-        "slots": ["A11"], "reason": "SLOT_CLASH",
-    }]
-
-
-def test_student_selection_reports_every_simultaneous_slot_clash():
-    subjects = []
-    choices = {}
-    for code, faculty in (("CSE1001", "Faculty A"), ("MAT1001", "Faculty B"), ("PHY1001", "Faculty C")):
-        option = _option("A11+A12", 10, "AVAILABLE", faculty)
-        option.offeringId = code.lower()
-        subjects.append(_subject(code, option))
-        choices[code] = option.offeringId
-    result = optimize(OptimizeInput(subjects=subjects,
-        preferences=PreferencesInput(selectedOfferings=choices)))
-    assert result.timetables == []
-    assert result.selectionValid is False
-    assert len(result.selectionConflicts) == 3
-    assert {tuple(conflict["courseCodes"]) for conflict in result.selectionConflicts} == {
-        ("CSE1001", "MAT1001"), ("CSE1001", "PHY1001"), ("MAT1001", "PHY1001"),
-    }
-    assert all(conflict["slots"] == ["A11", "A12"] for conflict in result.selectionConflicts)
-
-
-def test_parser_generates_stable_offering_id_when_source_does_not_supply_one():
-    from backend.parser import parse_vtop_data
-    parsed = parse_vtop_data('[{"courseCode":"CSE1001","courseTitle":"Test","credits":3,"options":[{"facultyName":"Faculty A","slot":"A11","componentType":"Theory","venue":"AB01-101"}]}]')
-    offering_id = parsed.subjects[0].options[0].offeringId
-    assert offering_id == '["CSE1001","THEORY",["A11"],"FACULTY A","AB01-101"]'
-
-
-def test_before_lunch_class_makes_free_after_lunch_period_score_better():
-    before = _option("C11", faculty="Faculty A")
-    after_alt = _option("A21", faculty="Faculty B")
-    later_alt = _option("A14", faculty="Faculty C")
-    subjects = [_subject("CSE1001", before), _subject("MAT1001", after_alt, later_alt)]
-    result = optimize(OptimizeInput(subjects=subjects,
-        preferences=PreferencesInput(mode="PLANNING", mandatoryLunch=True), topN=5))
-    assert result.timetables
-    assert result.timetables[0].courses[1].slot == "A14"
-    assert any(course.slot == "A21" for tt in result.timetables for course in tt.courses)
-    assert all(_schedule_final_valid(tt, OptimizeInput(subjects=subjects,
-        preferences=PreferencesInput(mode="PLANNING", mandatoryLunch=True))) for tt in result.timetables)
-
-
-def test_turning_lunch_preference_off_preserves_both_period_choices():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("A21"), _option("C11"))],
-        preferences=PreferencesInput(mode="PLANNING", mandatoryLunch=False), topN=5))
-    assert {course.slot for tt in result.timetables for course in tt.courses} == {"A21", "C11"}
-
-
-def test_evening_preference_can_outweigh_soft_lunch_cost():
-    subject = _subject("CSE1001", _option("A21"), _option("A11"))
-    prefs = PreferencesInput(mode="PLANNING", timePreference="evening", mandatoryLunch=True)
-    result = optimize(OptimizeInput(subjects=[subject], preferences=prefs, topN=5))
-    assert result.timetables
-    assert result.timetables[0].courses[0].slot == "A21"
-    assert "soft preference" in result.lunchPreferenceNote
-    after_score = compute_score([(subject, subject.options[0])], prefs)
-    morning_score = compute_score([(subject, subject.options[1])], prefs)
-    assert after_score.overall > morning_score.overall
-
-
-def test_without_before_class_after_lunch_is_still_only_a_soft_preference():
-    subject = _subject("CSE1001", _option("A21"), _option("A11"))
-    prefs = PreferencesInput(mode="PLANNING", timePreference="balanced", mandatoryLunch=True)
-    result = optimize(OptimizeInput(subjects=[subject], preferences=prefs, topN=5))
-    assert result.timetables
-    assert result.timetables[0].courses[0].slot == "A11"
-    assert all(tt.courses[0].slot in {"A11", "A21"} for tt in result.timetables)
-
-
-def test_after_lunch_offering_is_allowed_when_it_is_the_only_valid_option():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("A21"))],
-        preferences=PreferencesInput(mode="PLANNING", mandatoryLunch=True)))
-    assert result.timetables
-    assert result.timetables[0].courses[0].slot == "A21"
-
-
-def test_before_and_after_periods_may_both_be_scheduled_without_a_real_clash():
-    subjects = [
-        _subject("CSE1001", _option("C11")),
-        _subject("MAT1001", _option("A21", faculty="Faculty B")),
-    ]
-    result = optimize(OptimizeInput(subjects=subjects,
-        preferences=PreferencesInput(mode="PLANNING", mandatoryLunch=True)))
-    assert result.timetables
-    assert {course.slot for course in result.timetables[0].courses} == {"C11", "A21"}
-    assert "additional lunch score cost" in result.lunchPreferenceNote
-    assert _schedule_final_valid(result.timetables[0], OptimizeInput(subjects=subjects,
-        preferences=PreferencesInput(mode="PLANNING", mandatoryLunch=True)))
-
-
-def test_day_scholar_and_lunch_preferences_are_independent():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("A11"), _option("C11"))],
-        preferences=PreferencesInput(mode="PLANNING", dayScholar=True, mandatoryLunch=True)))
-    assert result.timetables
-    assert result.mode == "PLANNING"
-
-
-def test_day_scholar_prefers_530_finish_to_630_finish():
-    # This isolates finish-time scoring. The official slot map has no exact
-    # 17:30 or 18:30 end times; end-to-end behavior is covered below using it.
-    finish_530 = _score_day_scholar_meetings([("MON", "17:00", "17:30", "fixture")])
-    finish_630 = _score_day_scholar_meetings([("MON", "18:00", "18:30", "fixture")])
-    assert finish_530 > finish_630
-    assert finish_530 > 0.9
-    assert finish_630 < 0.9
-
-
-def test_day_scholar_strongly_rewards_by_six_and_penalizes_later_finish_progressively():
-    finish_by_six = _score_day_scholar_meetings([("MON", "16:25", "18:00", "fixture")])
-    five_minutes_late = _score_day_scholar_meetings([("MON", "18:00", "18:05", "fixture")])
-    six_thirty = _score_day_scholar_meetings([("MON", "18:00", "18:30", "fixture")])
-    latest_official = _score_day_scholar_meetings([("MON", "18:00", "19:30", "fixture")])
-    assert finish_by_six == 0.9
-    assert finish_by_six > five_minutes_late > six_thirty > latest_official
-    assert latest_official == 0.0
-
-
-def test_day_scholar_prefers_official_before_six_finish_but_keeps_late_alternative():
-    subject = _subject("CSE1001", _option("B21"), _option("C21", faculty="Faculty B"))
-    inp = OptimizeInput(subjects=[subject], preferences=PreferencesInput(
-        mode="PLANNING", dayScholar=True,
-    ), topN=5)
-    result = optimize(inp)
-    assert [tt.courses[0].slot for tt in result.timetables][0] == "B21"  # Ends 17:55.
-    assert "C21" in [tt.courses[0].slot for tt in result.timetables]  # Ends 19:30; remains valid.
-    assert all(_schedule_final_valid(tt, inp) for tt in result.timetables)
-
-
-def test_day_scholar_late_only_offering_is_not_infeasible():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("C21"))],
-        preferences=PreferencesInput(mode="PLANNING", dayScholar=True)))
-    assert result.timetables
-    assert result.timetables[0].courses[0].slot == "C21"
-    assert result.infeasibleCourses == []
-
-
-def test_conflicting_soft_preferences_return_valid_alternatives():
-    subject = _subject("CSE1001", _option("C11"), _option("C21", faculty="Faculty B"))
-    prefs = PreferencesInput(mode="PLANNING", dayScholar=True, mandatoryLunch=True,
-                             preferredFreeDay="MON", maxGap=0)
-    result = optimize(OptimizeInput(subjects=[subject], preferences=prefs, topN=5))
-    assert {tt.courses[0].slot for tt in result.timetables} == {"C11", "C21"}
-    assert result.feasibleCount == 2
-    assert all(_schedule_final_valid(tt, OptimizeInput(subjects=[subject], preferences=prefs))
-               for tt in result.timetables)
-
-
-def test_morning_preference_can_fall_back_to_post_lunch_without_rejecting_schedule():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("A21"))],
-        preferences=PreferencesInput(mode="PLANNING", timePreference="morning")))
-    assert result.timetables
-    assert result.timetables[0].courses[0].slot == "A21"
-    assert result.policyFallbackNote is not None
-
-
-def test_retired_early_class_and_unrequested_saturday_bias_do_not_change_score():
-    monday = _option("A11")
-    saturday = _option("D13")
-    monday_subject = _subject("CSE1001", monday)
-    saturday_subject = _subject("CSE1001", saturday)
-    baseline = compute_score([(monday_subject, monday)], PreferencesInput(mode="PLANNING"))
-    old_early_flag = compute_score([(monday_subject, monday)],
-        PreferencesInput(mode="PLANNING", avoidEarlyMorning=True))
-    saturday_score = compute_score([(saturday_subject, saturday)], PreferencesInput(mode="PLANNING"))
-    assert old_early_flag.overall == baseline.overall
-    assert saturday_score.overall == baseline.overall
-
-
-def test_unmapped_venue_travel_is_unknown_not_perfect():
-    first, second = _option("B11"), _option("C11", faculty="Faculty B")
-    for option in (first, second):
-        option.venue = "AB305"
-        option.building = None
-    subject_a, subject_b = _subject("CSE1001", first), _subject("MAT1001", second)
-    score = compute_score([(subject_a, first), (subject_b, second)], PreferencesInput(walkingPriority=True))
-    assert score.travelScore is None
-    assert score.travelUnknownTransitions == 1
-
-
-def test_lunch_soft_score_applies_independently_to_day_scholars():
-    subject = _subject("CSE1001", _option("A21"))
-    score = compute_score([(subject, subject.options[0])],
-        PreferencesInput(dayScholar=True, mandatoryLunch=True))
-    assert score.lunchScore < 100
-
-
-def test_evening_policy_rejects_0830_and_reports_fallback():
-    early_only = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("A11"))],
-        preferences=PreferencesInput(mode="PLANNING", timePreference="evening")))
-    assert not early_only.timetables
-    later = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("A11"), _option("B11"), _option("C11"), _option("A21"))],
-        preferences=PreferencesInput(mode="PLANNING", timePreference="evening")))
-    assert later.timetables
-    assert all(course.slot != "A11" for timetable in later.timetables for course in timetable.courses)
-    assert [tt.courses[0].slot for tt in later.timetables] == ["A21", "C11", "B11"]
-
-
-def test_morning_policy_orders_fewer_late_sessions_before_soft_score():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("A11"), _option("A21"))],
-        preferences=PreferencesInput(mode="PLANNING", timePreference="morning"), topN=2))
-    assert result.timetables
-    assert result.timetables[0].courses[0].slot == "A11"
-
-
-def test_morning_policy_uses_verified_daily_finish_end_time():
-    subject = _subject("CSE1001", _option("C11"))
-    callback = TimetableSolutionCallback([], [], [], PreferencesInput(timePreference="morning"))
-    score = compute_score([(subject, subject.options[0])], PreferencesInput(timePreference="morning"))
-    key = callback._rank_key([(subject, subject.options[0])], score)
-    assert key[1] == 13 * 60 + 10
-
-
-def test_morning_schedule_that_fits_before_lunch_has_no_fallback_note():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("A11"), _option("A21"))],
-        preferences=PreferencesInput(mode="PLANNING", timePreference="morning"), topN=1))
-    assert result.timetables[0].courses[0].slot == "A11"
+def test_morning_timetable_that_fits_before_lunch_has_no_policy_fallback_note():
+    result = run([subject("CSE1001", option("A11", oid="before-lunch"),
+                            option("A21", oid="after-lunch"))], timePreference="morning")
+    assert result.timetables[0].courses[0].offeringId == "before-lunch"
     assert result.policyFallbackNote is None
 
 
-def test_lunch_period_penalties_are_symmetric_and_both_are_penalized():
-    before = _score_lunch([_option("C11")])
-    after = _score_lunch([_option("A21")])
-    both = _score_lunch([_option("C11"), _option("A21", faculty="Faculty B")])
-    assert before == after
-    assert both < before
+def test_policy_and_lunch_fallback_notes_only_describe_returned_fallbacks():
+    morning = run([subject("CSE1001", option("A21", oid="after-lunch"))],
+                  timePreference="morning", mandatoryLunch=True)
+    assert morning.policyFallbackNote and "post-lunch" in morning.policyFallbackNote
+    assert morning.lunchPreferenceNote is not None
+
+    evening = run([subject("CSE1001", option("B11", oid="before-lunch"))], timePreference="evening")
+    assert evening.policyFallbackNote and "before 1:15 PM" in evening.policyFallbackNote
+    assert "08:30" in evening.policyFallbackNote
+
+    no_fallback = run([subject("CSE1001", option("C21", oid="later"))], timePreference="evening")
+    assert no_fallback.policyFallbackNote is None
+    lunch_off = run([subject("CSE1001", option("A21", oid="after-lunch"))],
+                    timePreference="balanced", mandatoryLunch=False)
+    assert lunch_off.lunchPreferenceNote is None
+    lunch_adjacent = run([subject("CSE1001", option("C11", oid="before-lunch-period"))], mandatoryLunch=True)
+    assert lunch_adjacent.lunchPreferenceNote is not None
 
 
-def test_disabling_lunch_removes_all_lunch_score_penalties():
-    before = _option("C11")
-    after = _option("A21", faculty="Faculty B")
-    subject_a, subject_b = _subject("CSE1001", before), _subject("MAT1001", after)
-    score = compute_score([(subject_a, before), (subject_b, after)],
-        PreferencesInput(mandatoryLunch=False))
-    assert score.lunchScore == 100
+def test_preference_model_defaults_match_planner_defaults():
+    preferences = PreferencesInput()
+    assert preferences.mandatoryLunch is True
+    assert preferences.maxGap == 2
+    assert preferences.walkingPriority is True
+    assert preferences.maxClassesPerDay == 6
+
+
+@pytest.mark.parametrize("time_preference", ["morning", "evening", "balanced"])
+def test_late_only_offering_remains_feasible_for_every_time_preference(time_preference):
+    result = run([subject("CSE1001", option("C21", oid="after-six"))], timePreference=time_preference)
+    assert result.timetables
+    assert result.timetables[0].courses[0].offeringId == "after-six"
+
+
+def test_balanced_is_neutral_and_deterministically_keeps_both_equal_options():
+    subjects = [subject("CSE1001", option("A11",oid="early"), option("C21",oid="late"))]
+    first = run(subjects, timePreference="balanced")
+    second = run(subjects, timePreference="balanced")
+    assert {item.courses[0].offeringId for item in first.timetables} == {"early", "late"}
+    assert [item.courses[0].offeringId for item in first.timetables] == [item.courses[0].offeringId for item in second.timetables]
+
+
+def test_late_preference_does_not_override_hard_slot_clash():
+    result = run([subject("CSE1001", option("A21",oid="late"),option("B11",oid="early")),
+                  subject("MAT1001",option("A21","Math",oid="math"))])
+    assert result.timetables
+    assert all(tt.courses[0].offeringId == "early" for tt in result.timetables)
+    assert all(not slots_clash(tt.courses[0].slot,tt.courses[1].slot) for tt in result.timetables)
+
+
+def test_continuity_outranks_evening_preference():
+    result = run([subject("CSE1001", option("A21+A14",oid="continuous"),
+                            option("A14+C21",oid="late-but-gapped"))], timePreference="evening")
+    assert result.timetables[0].courses[0].offeringId == "continuous"
+    assert result.timetables[0].score.totalWeeklyGaps == 0
+
+
+def test_lunch_is_soft_and_can_be_used_when_only_offering():
+    result = run([subject("CSE1001",option("A21",oid="lunch"))],mandatoryLunch=True)
+    assert result.timetables and result.timetables[0].courses[0].offeringId == "lunch"
+
+
+def test_lunch_preference_breaks_tie_after_late_and_compactness():
+    # Equal late penalty, gap, isolated-day and weekday metrics; lunch breaks the tie.
+    result = run([subject("CSE1001",option("A11+B23+E23",oid="free"),option("C11+D21+E23",oid="occupied"))],
+                 mandatoryLunch=True)
+    assert result.timetables
+    assert result.timetables[0].courses[0].offeringId == "free"
+
+
+def test_lunch_disabled_does_not_add_lunch_objective_penalty():
+    result = run([subject("CSE1001",option("A11+B23+E23",oid="free"),option("C11+D21+E23",oid="occupied"))],
+                 mandatoryLunch=False)
+    assert {tt.courses[0].offeringId for tt in result.timetables} == {"free","occupied"}
+
+
+def test_gaps_use_official_occupied_periods_not_slot_strings():
+    metrics = _schedule_metrics([option("A11+B11")],False)
+    assert metrics["gaps"] == 0
+    assert _schedule_metrics([option("A11+C11")],False)["gaps"] == 1
+    assert _schedule_metrics([option("A11+C21")],False)["gaps"] == 0  # different sessions; lunch is not a gap
+    assert _schedule_metrics([option("C11+A21")],False)["gaps"] == 0  # periods 3 and 4 straddle lunch
+    assert _schedule_metrics([option("A21+C21")],False)["gaps"] == 2  # afternoon periods 4 and 7
+    assert _schedule_metrics([option("C21")],False)["gaps"] == 0  # no leading free-time penalty
+    weekly = _schedule_metrics([option("A11+C11"), option("D11+F11")],False)
+    assert weekly["gaps"] == 2  # one real gap on each of two weekdays
+
+
+def test_continuity_is_primary_even_when_time_preference_prefers_fragmented_option():
+    result = run([subject("CSE1001",option("A21+A14",oid="continuous"),option("A14+C21",oid="fragmented"))],
+                 timePreference="evening")
+    assert result.timetables[0].courses[0].offeringId == "continuous"
+    assert result.timetables[0].score.internalGapPeriods == 0
+
+
+def test_unavoidable_gap_remains_feasible_and_reports_proven_minimum():
+    result = run([subject("CSE1001", option("A11+C11", oid="only-gapped"))])
+    assert result.timetables
+    assert result.timetables[0].score.totalWeeklyGaps == 1
+    assert "proven minimum of 1 weekly internal gap" in (result.optimizationNote or "")
+
+
+def test_weekday_coverage_is_soft_and_saturday_is_not_penalized():
+    result = run([subject("CSE1001",option("A11",oid="mon"),option("D13",oid="sat"))])
+    assert result.timetables[0].courses[0].offeringId == "mon"
+
+
+@pytest.mark.parametrize("time_preference", ["morning", "evening", "balanced"])
+def test_legacy_day_scholar_value_does_not_affect_any_time_preference(time_preference):
+    subjects = [subject("CSE1001", option("A11", oid="early"), option("B21", oid="late"), option("C21", oid="latest"))]
+    ordinary = run(subjects, timePreference=time_preference)
+    legacy_day_scholar = run(subjects, timePreference=time_preference, dayScholar=True)
+    ordinary_ids = [tt.courses[0].offeringId for tt in ordinary.timetables]
+    legacy_ids = [tt.courses[0].offeringId for tt in legacy_day_scholar.timetables]
+    assert legacy_ids == ordinary_ids
+    assert all(tt.score.dayScholarPenalty == 0 for tt in legacy_day_scholar.timetables)
+
+
+def test_preferred_day_off_is_only_applied_when_selected():
+    subjects = [subject("CSE1001",option("A11",oid="mon"),option("D11",oid="tue"))]
+    assert {tt.courses[0].offeringId for tt in run(subjects).timetables} == {"mon", "tue"}
+    chosen = run(subjects, preferredFreeDay="MON")
+    assert chosen.timetables[0].courses[0].offeringId == "tue"
+
+
+def test_max_gap_zero_is_a_soft_preference_and_ranks_distribution():
+    result = run([subject("CSE1001", option("A21+C21", oid="one-long-gap"),
+                            option("A11+C11+D11+F11", oid="two-short-gaps"))], maxGap=0)
+    assert result.timetables
+    assert result.timetables[0].courses[0].offeringId == "two-short-gaps"
+    assert result.timetables[0].score.totalWeeklyGaps == 2
+    # The setting does not make a nonzero-gap schedule infeasible.
+    only = run([subject("MAT1001", option("A11+C11", oid="unavoidable"))], maxGap=0)
+    assert only.timetables and only.timetables[0].score.maxGapPenalty == 1
+
+
+def test_max_gap_priority_can_outweigh_lunch_cost_without_rejecting_either_schedule():
+    long_gap = option("A21+C21", oid="one-two-period-gap")
+    shorter_gaps = option("A11+C11+A21+B21", oid="two-one-period-gaps")
+    result = run([subject("CSE1001", long_gap, shorter_gaps)], maxGap=1, mandatoryLunch=True,
+                 timePreference="balanced")
+    assert result.timetables
+    assert result.timetables[0].courses[0].offeringId == "two-one-period-gaps"
+    assert result.timetables[0].score.totalWeeklyGaps == 2
+    assert result.timetables[0].score.maxGapPenalty == 0
+    assert result.timetables[0].score.lunchPenalty > 0
+    assert {tt.courses[0].offeringId for tt in result.timetables} == {"one-two-period-gap", "two-one-period-gaps"}
+
+
+def test_partial_lock_is_exact_while_unlocked_course_explores():
+    locked = option("A11+A12","Chosen","AB01",0,"FULL","locked")
+    free_a = option("D11","Flexible A","AB01",None,"UNKNOWN","free-a")
+    free_b = option("E11","Flexible B","AB01",None,"UNKNOWN","free-b")
+    result = run([subject("CSE1001",locked,option("E11","Other",oid="other")),
+                  subject("MAT1001",free_a,free_b)],selectedOfferings={"CSE1001":"locked"})
+    assert result.selectionValid is True and result.timetables
+    assert all(tt.courses[0].offeringId == "locked" and tt.courses[0].facultyName == "Chosen" for tt in result.timetables)
+    assert all(tt.courses[0].slot == "A11+A12" and tt.courses[0].venue == locked.venue for tt in result.timetables)
+    assert all(tt.courses[0].seatsAvailable == 0 and tt.courses[0].totalSeats == 60 for tt in result.timetables)
+    assert {tt.courses[1].offeringId for tt in result.timetables} == {"free-a", "free-b"}
+    assert result.timetables[0].courses[1].offeringId == "free-a"
+    assert result.timetables[0].courses[1].offeringId != "locked"
+    assert all(tt.courses[0].seatState == "FULL" for tt in result.timetables)
+
+
+def test_stale_lock_fails_but_empty_partial_lock_allows_exploration():
+    available = subject("CSE1001", option("A11", oid="a"), option("B11", oid="b"))
+    stale = optimize(OptimizeInput(subjects=[available], preferences=PreferencesInput(
+        mode="PLANNING", selectedOfferings={"CSE1001": "stale"})))
+    assert not stale.timetables
+    assert stale.selectionValid is False
+    assert stale.selectionErrors[0]["reason"] == "UNKNOWN_OFFERING"
+
+    unlocked = optimize(OptimizeInput(subjects=[available], preferences=PreferencesInput(
+        mode="PLANNING", selectedOfferings={}), topN=10))
+    assert unlocked.selectionValid is True
+    assert {tt.courses[0].offeringId for tt in unlocked.timetables} == {"a", "b"}
+
+
+def test_final_validation_rejects_locked_offering_or_metadata_substitution():
+    selected = option("A11+A12", faculty="Chosen faculty", building="AB02", oid="locked")
+    alternate = option("B11", faculty="Other faculty", building="AB01", oid="alternate")
+    inp = OptimizeInput(subjects=[subject("CSE1001", selected, alternate)], preferences=PreferencesInput(
+        mode="PLANNING", selectedOfferings={"CSE1001": "locked"}))
+    timetable = optimize(inp).timetables[0]
+    assert _schedule_final_valid(timetable, inp)
+
+    original_id = timetable.courses[0].offeringId
+    timetable.courses[0].offeringId = "alternate"
+    assert not _schedule_final_valid(timetable, inp)
+    timetable.courses[0].offeringId = original_id
+    timetable.courses[0].venue = alternate.venue
+    assert not _schedule_final_valid(timetable, inp)
+
+
+def test_all_simultaneous_locked_slot_conflicts_are_reported():
+    subjects = [subject(code, option("A11+A12", faculty=faculty, oid=code.lower()))
+                for code, faculty in (("CSE1001", "Faculty A"), ("MAT1001", "Faculty B"),
+                                      ("PHY1001", "Faculty C"))]
+    choices = {course.courseCode: course.options[0].offeringId for course in subjects}
+    result = optimize(OptimizeInput(subjects=subjects,
+        preferences=PreferencesInput(mode="PLANNING", selectedOfferings=choices)))
+    assert not result.timetables
+    assert result.selectionValid is False
+    assert result.optimizationOptimal is True
+    assert result.optimizationNote == "Hard constraints proven infeasible."
+    assert {tuple(conflict["courseCodes"]) for conflict in result.selectionConflicts} == {
+        ("CSE1001", "MAT1001"), ("CSE1001", "PHY1001"), ("MAT1001", "PHY1001")}
+    assert all(conflict["slots"] == ["A11", "A12"] for conflict in result.selectionConflicts)
+
+
+@pytest.mark.parametrize("time_preference", ["morning", "evening", "balanced"])
+def test_locks_remain_exact_with_combined_student_preferences(time_preference):
+    locked = option("C11+C12", "Selected faculty", "AB02", 0, "FULL", "locked-id")
+    unlocked_a = option("D21", "Flexible A", "AB01", None, "UNKNOWN", "flex-a")
+    unlocked_b = option("D21", "Flexible B", "AB01", None, "UNKNOWN", "flex-b")
+    result = run([subject("CSE1001", locked, option("B11", "Other", oid="not-locked")),
+                  subject("MAT1001", unlocked_a, unlocked_b)],
+                 selectedOfferings={"CSE1001": "locked-id"}, timePreference=time_preference,
+                 preferredFreeDay="FRI", maxGap=0,
+                 mandatoryLunch=True, walkingPriority=True)
+    assert result.timetables
+    assert {tt.courses[0].offeringId for tt in result.timetables} == {"locked-id"}
+    assert {tt.courses[0].facultyName for tt in result.timetables} == {"Selected faculty"}
+    assert {tt.courses[0].slot for tt in result.timetables} == {"C11+C12"}
+    assert {tt.courses[0].venue for tt in result.timetables} == {locked.venue}
+    assert {tt.courses[1].offeringId for tt in result.timetables} == {"flex-a", "flex-b"}
+
+
+def test_locked_ineligible_offering_is_not_substituted():
+    chosen = option("A11",seats=None,state="UNKNOWN",oid="chosen")
+    alternate = option("B11",oid="alternative")
+    result = optimize(OptimizeInput(subjects=[subject("CSE1001",chosen,alternate)],
+        preferences=PreferencesInput(mode="LIVE_REGISTRATION",selectedOfferings={"CSE1001":"chosen"})))
+    assert not result.timetables
+    assert result.selectionErrors[0]["reason"] == "OFFERING_NOT_ELIGIBLE"
+    assert result.excludedOfferings[0]["offeringId"] == "chosen"
+
+
+@pytest.mark.parametrize(("seats", "state", "oid"), [(0, "FULL", "zero"), (None, "UNKNOWN", "unknown")])
+def test_live_mode_seat_eligibility_and_planning_mode_support(seats, state, oid):
+    unavailable = option("A11", seats=seats, state=state, oid=oid)
+    assert run([subject("CSE1001", unavailable)]).timetables
+    result = optimize(OptimizeInput(subjects=[subject("CSE1001", unavailable)],
+        preferences=PreferencesInput(mode="LIVE_REGISTRATION")))
+    assert not result.timetables and result.infeasibleCourses == ["CSE1001"]
+
+
+def test_known_travel_distance_is_a_hard_validator_check(monkeypatch):
+    course1 = subject("CSE1001",option("A11",building="AB01",oid="one"))
+    course2 = subject("MAT1001",option("B11","Math","AB02",oid="two"))
+    inp = OptimizeInput(subjects=[course1,course2],preferences=PreferencesInput(mode="PLANNING"))
+    out = run([course1,course2])
+    assert out.timetables
+    monkeypatch.setattr(DataStore,"get_walking_minutes",classmethod(lambda cls,a,b: 10 if (a,b)==("AB01","AB02") else 0))
+    assert not _schedule_final_valid(out.timetables[0],inp) # only five minutes are available
+
+
+def _manual_timetable(options, prefs=None):
+    from backend import optimizer
+    selected = [(subject(f"CSE{index:04d}", offering), offering)
+                for index, offering in enumerate(options, start=1001)]
+    preferences = prefs or PreferencesInput(mode="PLANNING")
+    return (RankedTimetable(rank=1, score=compute_score(selected, preferences), grid=[],
+                            courses=optimizer.build_courses(selected)),
+            OptimizeInput(subjects=[item[0] for item in selected], preferences=preferences))
+
+
+def test_validator_checks_long_distance_across_empty_period_and_respects_intervening_class(monkeypatch):
+    from backend import optimizer
+    monkeypatch.setattr(DataStore, "get_walking_minutes", classmethod(lambda cls, a, b: 101))
+    empty_gap, empty_input = _manual_timetable([
+        option("A11", building="AB01", oid="first"),
+        option("C11", "Second", "AB02", oid="second"),
+    ])
+    assert not _schedule_final_valid(empty_gap, empty_input)  # 100 minutes available, route requires 101
+
+    monkeypatch.setattr(DataStore, "get_walking_minutes", classmethod(
+        lambda cls, a, b: 101 if {a, b} == {"AB01", "AB02"} else 0))
+    through_class, through_input = _manual_timetable([
+        option("A11", building="AB01", oid="first"),
+        option("B11", "Middle", "AB03", oid="middle"),
+        option("C11", "Last", "AB02", oid="last"),
+    ])
+    assert _schedule_final_valid(through_class, through_input)
+
+
+def test_validator_handles_adjacent_unknown_routes_and_composite_weekly_offerings(monkeypatch):
+    from backend import optimizer
+    monkeypatch.setattr(DataStore, "get_walking_minutes", classmethod(lambda cls, a, b: 10))
+    adjacent, adjacent_input = _manual_timetable([
+        option("A11", building="AB01", oid="first"),
+        option("B11", "Second", "AB02", oid="second"),
+    ])
+    assert not _schedule_final_valid(adjacent, adjacent_input)
+
+    monkeypatch.setattr(DataStore, "get_walking_minutes", classmethod(lambda cls, a, b: None))
+    unknown, unknown_input = _manual_timetable([
+        option("A11", building="AB01", oid="first"),
+        option("C11", "Second", "AB02", oid="second"),
+    ])
+    assert _schedule_final_valid(unknown, unknown_input)
+
+    monkeypatch.setattr(DataStore, "get_walking_minutes", classmethod(lambda cls, a, b: 10))
+    composite, composite_input = _manual_timetable([
+        option("A11+A12", building="AB01", oid="composite-one"),
+        option("B11+B12", "Second", "AB02", oid="composite-two"),
+    ])
+    assert not _schedule_final_valid(composite, composite_input)
+
+
+def test_cp_sat_uses_alternative_to_satisfy_known_travel(monkeypatch):
+    monkeypatch.setattr(DataStore,"get_walking_minutes",classmethod(
+        lambda cls,a,b: 10 if (a,b)==("AB01","AB02") else (0 if a==b else None)))
+    result=run([subject("CSE1001",option("A11",building="AB01",oid="first")),
+                subject("MAT1001",option("B11","Math","AB02",oid="too-far"),
+                        option("B11","Math same block","AB01",oid="walkable"))])
+    assert result.timetables
+    assert {tt.courses[1].offeringId for tt in result.timetables} == {"walkable"}
+
+
+@pytest.mark.parametrize(("second_start","expected"),[("10:05",False),("10:15",True)])
+def test_ten_minute_travel_requires_five_or_fifteen_minute_gap(monkeypatch,second_start,expected):
+    from backend import optimizer
+    original = DataStore.slot_times
+    DataStore.slot_times = dict(original)
+    DataStore.slot_times["A11"] = [("MON","09:00","10:00")]
+    DataStore.slot_times["B11"] = [("MON",second_start,"11:00")]
+    one, two = option("A11",building="AB01",oid="one"), option("B11",building="AB02",oid="two")
+    s1,s2 = subject("CSE1001",one),subject("MAT1001",two)
+    tt = RankedTimetable(rank=1,score=compute_score([(s1,one),(s2,two)],PreferencesInput()),grid=[],
+        courses=optimizer.build_courses([(s1,one),(s2,two)]))
+    monkeypatch.setattr(DataStore,"get_walking_minutes",classmethod(lambda cls,a,b: 10))
+    try:
+        assert _schedule_final_valid(tt,OptimizeInput(subjects=[s1,s2],preferences=PreferencesInput(mode="PLANNING"))) is expected
+    finally:
+        DataStore.slot_times = original
+
+
+def test_unknown_travel_is_not_assumed_zero_or_rejected(monkeypatch):
+    from backend import optimizer
+    monkeypatch.setattr(DataStore,"get_walking_minutes",classmethod(lambda cls,a,b: None))
+    a,b=option("A11",building=None,oid="a"),option("B11",building="AB02",oid="b")
+    s1,s2=subject("CSE1001",a),subject("MAT1001",b)
+    tt=RankedTimetable(rank=1,score=compute_score([(s1,a),(s2,b)],PreferencesInput()),grid=[],
+        courses=optimizer.build_courses([(s1,a),(s2,b)]))
+    assert _schedule_final_valid(tt,OptimizeInput(subjects=[s1,s2],preferences=PreferencesInput(mode="PLANNING")))
+
+
+def test_same_building_needs_no_interbuilding_travel(monkeypatch):
+    monkeypatch.setattr(DataStore,"get_walking_minutes",classmethod(lambda cls,a,b: 0 if a==b else None))
+    result=run([subject("CSE1001",option("A11",building="AB01")),
+                subject("MAT1001",option("B11","Math","AB01"))])
+    assert result.timetables
+
+
+def test_faculty_ratings_never_change_score_or_appear_as_fabricated_values():
+    a,b=option("A11",oid="a"),option("A11","Faculty B",oid="b")
+    s=subject("CSE1001",a,b)
+    assert compute_score([(s,a)],PreferencesInput()).overall == compute_score([(s,b)],PreferencesInput()).overall
+    result=run([s])
+    assert result.timetables
+    assert all(course.overallRating is None for tt in result.timetables for course in tt.courses)
+
+
+def test_every_returned_alternative_passes_independent_validation():
+    subjects = [subject("CSE1001", option("A11", oid="cse-a"), option("B11", oid="cse-b")),
+                subject("MAT1001", option("C11", "Math", oid="mat-c"), option("D11", "Math", oid="mat-d"))]
+    inp = OptimizeInput(subjects=subjects, preferences=PreferencesInput(mode="PLANNING"), topN=10)
+    result = optimize(inp)
+    assert len(result.timetables) == 3  # the fourth combination has a real internal gap and is outside the optimum tier
+    assert all(_schedule_final_valid(timetable, inp) for timetable in result.timetables)
+
+
+def test_enumeration_reports_optimality_and_feasible_count_consistently():
+    result=run([subject("CSE1001",option("A11",oid="a"),option("A11","B",oid="b"))])
+    assert result.timetables
+    assert result.feasibleCount >= len(result.timetables)
+    assert not result.optimizationOptimal or result.enumerationComplete
 
 
 def test_feasible_count_is_visited_assignments_not_returned_top_n():
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("A11"), _option("B11"))],
+    result = optimize(OptimizeInput(subjects=[subject("CSE1001", option("A11", oid="a"),
+                                                       option("B11", oid="b"))],
         preferences=PreferencesInput(mode="PLANNING"), topN=1))
     assert len(result.timetables) == 1
     assert result.feasibleCount == 2
     assert result.optimizationOptimal is True
 
 
-def test_interrupted_enumeration_status_does_not_claim_global_optimality(monkeypatch):
-    import backend.optimizer as optimizer_module
-
-    actual_solver = optimizer_module.cp_model.CpSolver
+def test_interrupted_optimization_does_not_claim_global_optimality(monkeypatch):
+    from types import SimpleNamespace
+    from backend import optimizer
+    observed = {}
 
     class InterruptedSolver:
         def __init__(self):
-            self.inner = actual_solver()
-            self.parameters = self.inner.parameters
+            self.parameters = SimpleNamespace()
+            self.solve_calls = 0
+        def Solve(self, model):
+            self.solve_calls += 1
+            observed["model"] = model
+            observed["constraint_count"] = len(model.Proto().constraints)
+            observed["solve_calls"] = self.solve_calls
+            return optimizer.cp_model.FEASIBLE
+        def Value(self, variable):
+            return variable.Name() == "pick_0_0"
 
-        def Solve(self, model, callback):
-            self.inner.Solve(model, callback)
-            return optimizer_module.cp_model.FEASIBLE
-
-    monkeypatch.setattr(optimizer_module.cp_model, "CpSolver", InterruptedSolver)
-    result = optimize(OptimizeInput(subjects=[_subject("CSE1001", _option("A11"), _option("B11"))],
-        preferences=PreferencesInput(mode="PLANNING"), topN=1))
+    monkeypatch.setattr(optimizer.cp_model,"CpSolver",InterruptedSolver)
+    result=run([subject("CSE1001",option("A11",oid="only"))])
     assert result.timetables
     assert result.optimizationOptimal is False
+    assert result.enumerationComplete is False
+    assert "incomplete" in (result.optimizationNote or "")
+    assert observed["solve_calls"] == 1
+    assert len(observed["model"].Proto().constraints) == observed["constraint_count"]
 
 
-def test_lunch_preference_does_not_disable_real_slot_clash_detection():
-    assert slots_clash("A11", "A11")
-    result = optimize(OptimizeInput(subjects=[
-        _subject("CSE1001", _option("A11")),
-        _subject("MAT1001", _option("A11", faculty="Faculty B")),
-    ], preferences=PreferencesInput(mode="PLANNING", mandatoryLunch=True)))
+def test_unknown_solver_status_does_not_claim_infeasibility_or_optimality(monkeypatch):
+    from types import SimpleNamespace
+    from backend import optimizer
+
+    class UnknownSolver:
+        def __init__(self):
+            self.parameters = SimpleNamespace()
+        def Solve(self, model):
+            return optimizer.cp_model.UNKNOWN
+
+    monkeypatch.setattr(optimizer.cp_model, "CpSolver", UnknownSolver)
+    result = run([subject("CSE1001", option("A11", oid="only"))])
     assert not result.timetables
-    assert "clash-free" in result.infeasibleExplanation
+    assert result.optimizationOptimal is False
+    assert "incomplete" in (result.optimizationNote or "").lower()
+    assert result.infeasibleExplanation == result.optimizationNote
 
 
-def test_preferred_day_off_and_gap_preference_still_score_with_lunch_rule():
-    subject = _subject("CSE1001", _option("A11"))
-    other = _subject("MAT1001", _option("A14", faculty="Faculty B"))
-    selected = [(subject, subject.options[0]), (other, other.options[0])]
-    no_gap = compute_score(selected, PreferencesInput(maxGap=0, mandatoryLunch=True))
-    large_gap = compute_score(selected, PreferencesInput(maxGap=4, mandatoryLunch=True))
-    preferred_day = compute_score(selected, PreferencesInput(preferredFreeDay="MON", mandatoryLunch=True))
-    assert no_gap.gapScore < large_gap.gapScore
-    assert preferred_day.preferenceMatch < no_gap.preferenceMatch
+def test_solver_stages_share_one_twenty_second_deadline(monkeypatch):
+    from types import SimpleNamespace
+    from backend import optimizer
 
+    now = [0.0]
+    budgets = []
 
-def test_every_returned_timetable_passes_independent_final_validation():
-    result = optimize(OptimizeInput(subjects=[
-        _subject("CSE1001", _option("A21"), _option("C11"), _option("A11")),
-        _subject("MAT1001", _option("B11", faculty="Faculty B")),
-    ], preferences=PreferencesInput(mode="PLANNING", mandatoryLunch=True)))
+    class AdvancingOptimalSolver:
+        def __init__(self):
+            self.parameters = SimpleNamespace(max_time_in_seconds=0.0)
+        def Solve(self, model):
+            budgets.append(self.parameters.max_time_in_seconds)
+            now[0] += 3.0
+            return optimizer.cp_model.OPTIMAL
+        def Value(self, variable):
+            return variable.Name() == "pick_0_0"
+        def ObjectiveValue(self):
+            return 0.0
+
+    monkeypatch.setattr(optimizer.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(optimizer.cp_model, "CpSolver", AdvancingOptimalSolver)
+    result = run([subject("CSE1001", option("A11", oid="only"))])
     assert result.timetables
-    inp = OptimizeInput(subjects=[
-        _subject("CSE1001", _option("A21"), _option("C11"), _option("A11")),
-        _subject("MAT1001", _option("B11", faculty="Faculty B")),
-    ], preferences=PreferencesInput(mode="PLANNING", mandatoryLunch=True))
-    assert all(_schedule_final_valid(tt, inp) for tt in result.timetables)
+    assert budgets == [20.0, 17.0, 14.0, 11.0, 8.0, 5.0, 2.0]
+    assert result.optimizationOptimal is False  # enumeration had no time left on the same deadline
